@@ -17,28 +17,33 @@ ENV["PATH"] = f"{Path.home()}/.local/bin:{Path.home()}/.cargo/bin:/opt/homebrew/
 HINTS = [
     (
         "a1",
-        "Lookahead Prefetcher Confidence Gating & Anti-Pollution (engine/crates/emoe-prefetch)",
-        "Focus ONLY on engine/crates/emoe-prefetch/src/. On uniform-adversarial, the prefetcher wastes ~40,529 prefetches (6.4% accuracy), polluting VRAM/RAM and burning PCIe/NVMe bandwidth. Also on phase-shift, accuracy is only 50%. Add adaptive confidence/entropy gating, exponential decay / sliding window on transition counts so phase shifts adapt quickly, and throttle/suppress prefetching when recent hit accuracy drops below a break-even threshold."
+        "emoe-prefetch",
+        "Prefetch Confidence Gating & Phase-Shift Decay",
+        "Edit ONLY engine/crates/emoe-prefetch/src/ (read only files in that crate). On uniform-adversarial, 40,529 wasted prefetches (6.4% accuracy) pollute VRAM/RAM and burn PCIe/NVMe bandwidth; on phase-shift, accuracy is 50%. Add adaptive confidence gating (e.g. skip prefetching when recent EWMA accuracy or transition probability is low, and decay old transition counts so phase shifts adapt quickly). Make ONE focused, clean change, run `cargo test --manifest-path engine/Cargo.toml -p emoe-prefetch` once, and finish immediately."
     ),
     (
         "a2",
-        "3-Tier Cache Pinning & Replacement Policy (engine/crates/emoe-cache)",
-        "Focus ONLY on engine/crates/emoe-cache/src/. Look at the huge pin thrashing (pin_promotions ~10,705 vs pin_evictions ~10,672 on zipf-markov) and high VRAM/RAM evictions. Optimize the 3-tier replacement/admission/pinning policy (e.g., frequency-with-decay / W-TinyLFU or segmented LRU + hysteresis for pin promotion/eviction + avoiding VRAM pollution on one-shot cold misses) to increase VRAM hit rate and reduce NVMe misses across zipf-markov, phase-shift, and uniform-adversarial."
+        "emoe-cache",
+        "3-Tier Cache Pin Hysteresis & Anti-Pollution",
+        "Edit ONLY engine/crates/emoe-cache/src/ (read only files in that crate). Baseline shows massive pin thrashing (10,705 pin_promotions vs 10,672 pin_evictions on zipf-markov) and high VRAM evictions. Optimize the 3-tier replacement/admission/pinning policy (hysteresis on pin promotion/eviction, frequency decay or segmented admission so one-shot cold misses don't evict hot VRAM experts) to raise VRAM hit rate and cut NVMe misses across all 3 workloads. Make ONE focused change, run `cargo test --manifest-path engine/Cargo.toml -p emoe-cache` once, and finish immediately."
     ),
     (
         "a3",
-        "Cache-Aware Speculative Decoding K-Controller (engine/crates/emoe-speculative)",
-        "Focus ONLY on engine/crates/emoe-speculative/src/. Currently cache-aware-adaptive achieves Avg K ~1.00 on zipf-markov (40.69 tok/s vs 36.61 standard) and ~0.95 on phase-shift (29.83 tok/s). Analyze cost_model.rs and gate.rs carefully and improve the dynamic K selection / expected-speedup optimization (e.g. searching optimal K in 0..=max_k using tighter hit-rate / cold-miss overlap accounting and EWMA hit-rate tracking) without hurting uniform-adversarial (which should stay gated at K=0)."
+        "emoe-speculative",
+        "Cache-Aware Speculative Decoding K-Controller",
+        "Edit ONLY engine/crates/emoe-speculative/src/ (read only files in that crate). Analyze cost_model.rs and gate.rs and optimize dynamic K selection (0..=max_k) and hit-rate estimation to maximize adaptive speculative tok/s on zipf-markov and phase-shift while keeping uniform-adversarial safely gated at K=0. Make ONE focused change, run `cargo test --manifest-path engine/Cargo.toml -p emoe-speculative` once, and finish immediately."
     ),
     (
         "a4",
-        "Higher-Order / Top-K Transition Prediction & Prefetch Budget Tuning (engine/crates/emoe-prefetch + emoe-cache)",
-        "Focus on engine/crates/emoe-prefetch/src/ and/or engine/crates/emoe-cache/src/. Push useful prefetch coverage higher on zipf-markov and phase-shift while keeping wasted prefetches minimal on uniform-adversarial (e.g., blending per-layer global frequency + markov transitions with adaptive confidence threshold, or RAM-tier prefetch admission without evicting hot VRAM experts)."
+        "emoe-prefetch",
+        "Higher-Coverage Markov + Frequency Lookahead Predictor",
+        "Edit ONLY engine/crates/emoe-prefetch/src/ (read only files in that crate). Now that wasted prefetches are controlled, improve useful prefetch coverage on zipf-markov and phase-shift (e.g. top-K transition candidates or blending transition probability with layer-hotness prior when confidence is high) without re-introducing wasted prefetches on uniform-adversarial. Make ONE focused change, run `cargo test --manifest-path engine/Cargo.toml -p emoe-prefetch` once, and finish immediately."
     ),
     (
         "a5",
-        "Joint Tuning & Remaining Bottleneck Optimization (emoe-cache / emoe-prefetch / emoe-speculative)",
-        "Inspect the latest per-workload metrics across zipf-markov, phase-shift, and uniform-adversarial, identify the single highest-leverage remaining bottleneck across emoe-cache, emoe-prefetch, or emoe-speculative, and make one clean, well-tested optimization to push the composite geometric mean score even higher."
+        "emoe-cache",
+        "Prefetch-Aware Tier Admission & RAM-Tier Retention",
+        "Edit ONLY engine/crates/emoe-cache/src/ (read only files in that crate). Look at the latest metrics across all 3 workloads and eliminate the biggest remaining cache bottleneck (e.g. smarter RAM-tier eviction / frequency-recency balance / prefetch admission so RAM hits stay high and NVMe misses drop further). Make ONE focused change, run `cargo test --manifest-path engine/Cargo.toml -p emoe-cache` once, and finish immediately."
     ),
 ]
 
@@ -76,11 +81,28 @@ def append_tsv(commit, attempt_id, status, metric, summary):
     with RESULTS_TSV.open("a") as f:
         f.write(f"{commit}\t{attempt_id}\t{status}\t{m}\t{s}\n")
 
+def compact_metrics(m: dict) -> str:
+    lines = [f"composite_geomean_tok_s={m['composite_geomean_tok_s']}"]
+    for w, d in m["workloads"].items():
+        lines.append(
+            f"  {w}: decode={d['decode_tok_s']:.2f} tok/s, spec_adaptive={d['spec_adaptive_tok_s']:.2f} (avg_k={d['spec_avg_k']:.2f}), "
+            f"vram_hit={d['vram_hit_rate']*100:.1f}%, ram_hit={d['ram_hit_rate']*100:.1f}%, nvme_miss={d['nvme_miss_rate']*100:.1f}%, "
+            f"pin_promo={d['pin_promotions']}/evict={d['pin_evictions']}, "
+            f"prefetch_acc={d['prefetch_accuracy']*100:.1f}% cov={d['prefetch_coverage']*100:.1f}% wasted={d['prefetch_wasted']}"
+        )
+    return "\n".join(lines)
+
 def main():
     RUNS_DIR.mkdir(exist_ok=True)
+    # Clean any partial working tree edits from interrupted run
+    sh("git checkout -- engine/ || true")
+    sh("git clean -fd engine/ || true")
+
+    # Reset results.tsv and history cleanly from current HEAD (a0)
+    if RESULTS_TSV.exists():
+        RESULTS_TSV.unlink()
     history = []
 
-    # Baseline (a0)
     b_out = RUNS_DIR / "a0_metrics.json"
     ok, base_metric, base_data, out, err = run_checks(b_out)
     if not ok:
@@ -104,52 +126,58 @@ def main():
     history.append(entry0)
     print(f"[a0] baseline metric={base_metric:.4f} sha={base_sha}", flush=True)
 
-    for attempt_id, title, hint in HINTS:
+    for attempt_id, crate, title, hint in HINTS:
         t0 = time.time()
         pre_sha = head_sha()
         latest_kept = [h for h in history if h["status"] in ("baseline", "keep")][-1]
         tsv_text = RESULTS_TSV.read_text()
 
-        prompt = f"""You are running iteration {attempt_id} of an automated agent-build-loop ratchet on this repository.
+        prompt = f"""You are running iteration {attempt_id} of an automated agent-build-loop ratchet.
+Be fast and surgical: read ONLY files in engine/crates/{crate}/src/, apply ONE focused optimization, run `cargo test --manifest-path engine/Cargo.toml -p {crate}` ONCE, and stop immediately. Do NOT run ./checks.sh or git commit (the outer ratchet driver handles that).
 
-CURRENT SCOREBOARD (results.tsv):
+CURRENT SCOREBOARD:
 {tsv_text}
 
-CURRENT BEST METRIC: {best_metric:.4f} (composite geometric mean of decode_tok_s and speculative.adaptive_tok_s across zipf-markov, phase-shift, uniform-adversarial).
-LATEST KEPT DETAILED METRICS:
-{json.dumps(latest_kept["metrics"], indent=2)}
+CURRENT BEST METRIC: {best_metric:.4f}
+LATEST KEPT METRICS:
+{compact_metrics(latest_kept["metrics"])}
 
-HARD RULES (from program.md):
-- NEVER edit any Protected file: program.md, checks.sh, tools/**, engine/crates/emoe-sim/**, engine/crates/emoe-cli/**, appliance/**.
-- ONLY edit files under: engine/crates/emoe-cache/src/**, engine/crates/emoe-prefetch/src/**, engine/crates/emoe-speculative/src/**, engine/crates/emoe-format/src/**, engine/crates/emoe-io/src/**.
-- Do NOT run git commit or git push (the ratchet driver handles commit/revert).
-- Make ONE focused, genuine algorithmic optimization, run `./checks.sh` to verify tests pass and check the new METRIC, and keep your code clean and well-tested.
+HARD RULES:
+- ONLY edit files under engine/crates/{crate}/src/.
+- NEVER touch program.md, checks.sh, tools/, engine/crates/emoe-sim/, engine/crates/emoe-cli/, or appliance/.
 
-TARGET FOR THIS ITERATION ({attempt_id} — {title}):
+TASK ({attempt_id} — {title}):
 {hint}
 
-End your response with a single line starting with: SUMMARY: <concise 1-sentence description of what you changed and why>
+End with a single line: SUMMARY: <concise 1-sentence description of what you changed and why>
 """
-        print(f"[{attempt_id}] invoking agy gemini-helium-xhigh ({title})...", flush=True)
-        agy_p = subprocess.run(
-            [
-                "agy",
-                "--model", "gemini-helium-xhigh",
-                "--effort", "xhigh",
-                "--mode", "auto",
-                "--dangerously-skip-permissions",
-                "-p", prompt,
-            ],
-            cwd=ROOT,
-            env=ENV,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        wall_s = round(time.time() - t0, 1)
+        print(f"[{attempt_id}] invoking agy gemini-helium-high ({title})...", flush=True)
+        stdout_text = ""
+        timed_out = False
+        try:
+            agy_p = subprocess.run(
+                [
+                    "agy",
+                    "--model", "gemini-helium-high",
+                    "--effort", "high",
+                    "--mode", "auto",
+                    "--dangerously-skip-permissions",
+                    "-p", prompt,
+                ],
+                cwd=ROOT,
+                env=ENV,
+                capture_output=True,
+                text=True,
+                timeout=150,
+            )
+            stdout_text = agy_p.stdout
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout_text = (exc.stdout or b"").decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
 
+        wall_s = round(time.time() - t0, 1)
         summary = title
-        for line in reversed(agy_p.stdout.splitlines()):
+        for line in reversed(stdout_text.splitlines()):
             if line.strip().startswith("SUMMARY:"):
                 summary = line.strip()[len("SUMMARY:"):].strip()
                 break
@@ -167,13 +195,12 @@ End your response with a single line starting with: SUMMARY: <concise 1-sentence
         else:
             status = "discard"
             if not changed:
-                reason = "No editable files changed"
+                reason = "timeout before edits" if timed_out else "no editable files changed"
             elif not ok:
-                reason = "checks.sh failed (tests or protected file)"
+                reason = "checks.sh failed"
             else:
-                reason = f"Did not beat bar ({metric:.4f} <= {best_metric:.4f})"
+                reason = f"did not beat bar ({metric:.4f} <= {best_metric:.4f})"
             summary = f"{summary} [discarded: {reason}]"
-            # Revert all working tree changes in engine/
             sh("git checkout -- .")
             sh("git clean -fd engine/")
             commit_sha = pre_sha
@@ -199,7 +226,7 @@ End your response with a single line starting with: SUMMARY: <concise 1-sentence
         print(f"[{attempt_id}] status={status} metric={metric} delta={delta_pct}% wall={wall_s}s sha={commit_sha}", flush=True)
 
     HISTORY_JSON.write_text(json.dumps(history, indent=2) + "\n")
-    sh("git add results.tsv runs/")
+    sh("git add tools/run_ratchet.py results.tsv runs/")
     sh("git commit -m 'chore(ratchet): record agent-build-loop optimization results and metrics'")
     sh("git push origin main")
     print("=== RATCHET COMPLETE ===", flush=True)
