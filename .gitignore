@@ -1,0 +1,10 @@
+.agy-build.log
+.agy-build.pid
+.agy-input.jsonl
+.DS_Store
+target/
+build/
+__pycache__/
+*.pyc
+.venv/
+*.emoe
