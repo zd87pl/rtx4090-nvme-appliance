@@ -1,0 +1,10 @@
+# /etc/udev/rules.d/60-nvme-scheduler.rules
+# Tune NVMe block queues for high-depth O_DIRECT + io_uring MoE slab reads.
+# - scheduler=none: bypass legacy blk-mq software elevator (NVMe is multi-queue).
+# - rq_affinity=2: complete I/O on the exact submitting CPU core for lower jitter.
+# - read_ahead_kb=256: modest kernel read-ahead (direct I/O bypasses page cache).
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rotational}=="0", \
+    ATTR{queue/scheduler}="none", \
+    ATTR{queue/rq_affinity}="2", \
+    ATTR{queue/read_ahead_kb}="256", \
+    ATTR{queue/nomerges}="1"

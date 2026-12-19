@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional Nightly emoe Benchmark Timer (disabled by default)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=emoe-benchmark.service
+
+[Install]
+WantedBy=timers.target

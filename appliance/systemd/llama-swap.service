@@ -1,0 +1,37 @@
+[Unit]
+Description=llama-swap Hot Model Router (RTX 4090 Exclusive GPU Group)
+After=network-online.target rtx4090-tuning.service emoe-telemetry.service
+Wants=network-online.target rtx4090-tuning.service
+
+[Service]
+Type=simple
+User=emoe
+Group=emoe
+SupplementaryGroups=video render
+EnvironmentFile=-/etc/emoe/models.env
+ExecStart=/opt/emoe/bin/llama-swap -config /etc/emoe/llama-swap.yaml -listen 127.0.0.1:8080
+# Clean process-group teardown so child CUDA backends always release VRAM on stop/swap.
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=45
+ExecStopPost=/usr/bin/bash -c 'command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader || true'
+Restart=on-failure
+RestartSec=5s
+
+# Required for pinned host staging rings, mlock, and io_uring fixed buffers.
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+# Keep CPUSchedulingPolicy=other (avoid FIFO/RR starvation of io_uring & NVMe IRQ threads).
+CPUSchedulingPolicy=other
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+
+# Basic hardening compatible with CUDA/NVMe direct access.
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/models /var/lib/emoe-appliance
+
+[Install]
+WantedBy=multi-user.target

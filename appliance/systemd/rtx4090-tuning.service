@@ -1,0 +1,15 @@
+[Unit]
+Description=RTX 4090 Persistence, Power Cap, and CPU Performance Tuning
+Documentation=file:///etc/emoe/thermal-watchdog.txt
+After=multi-user.target nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/emoe/gpu.env
+ExecStart=/opt/emoe/bin/apply-rtx4090-tuning.sh
+ExecStop=-/usr/bin/nvidia-smi -rgc
+
+[Install]
+WantedBy=multi-user.target

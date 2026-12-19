@@ -1,0 +1,35 @@
+[Unit]
+Description=emoe Telemetry & Health Service (Loopback 127.0.0.1:9108)
+After=network.target
+
+[Service]
+Type=simple
+User=emoe
+Group=emoe
+SupplementaryGroups=video render
+EnvironmentFile=-/etc/emoe/models.env
+Environment=PYTHONPATH=/opt/emoe/appliance
+ExecStart=/usr/bin/python3 -m telemetry --host 127.0.0.1 --port 9108 --probe auto
+Restart=always
+RestartSec=3s
+
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+CPUSchedulingPolicy=other
+Nice=5
+
+# Strict hardening for loopback-only HTTP service.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

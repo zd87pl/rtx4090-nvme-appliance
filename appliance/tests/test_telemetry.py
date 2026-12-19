@@ -1,0 +1,191 @@
+"""Unit and live HTTP integration tests for `appliance/telemetry`."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+APPLIANCE_DIR = Path(__file__).resolve().parents[1]
+if str(APPLIANCE_DIR) not in sys.path:
+    sys.path.insert(0, str(APPLIANCE_DIR))
+
+from telemetry.gpu_probe import (  # noqa: E402
+    MockGpuProbe,
+    build_gpu_probe,
+    parse_nvidia_smi_csv,
+    parse_nvidia_smi_dmon_pcie,
+)
+from telemetry.metrics import EngineMetrics, MetricsStore  # noqa: E402
+from telemetry.server import MAX_INGEST_BYTES, create_server  # noqa: E402
+
+
+def test_parse_nvidia_smi_csv_valid_and_na() -> None:
+    snap = parse_nvidia_smi_csv(
+        "NVIDIA GeForce RTX 4090, 21504, 24564, 67, 342.5, 93, 4, 16\n",
+        pcie_rx_bps=19_200_000_000.0,
+        pcie_tx_bps=510_000_000.0,
+    )
+    assert snap.name == "NVIDIA GeForce RTX 4090"
+    assert snap.vram_used_bytes == 21504 * 1024 * 1024
+    assert snap.vram_total_bytes == 24564 * 1024 * 1024
+    assert snap.temperature_c == 67.0
+    assert snap.power_watts == 342.5
+    assert snap.utilization_ratio == pytest.approx(0.93)
+    assert snap.pcie_gen == 4
+    assert snap.pcie_width == 16
+    assert snap.pcie_rx_bytes_per_s == 19_200_000_000.0
+
+    na_snap = parse_nvidia_smi_csv("RTX 4090, [N/A], 24564, N/A, [Not Supported], 0, 4, 16\n")
+    assert na_snap.vram_used_bytes == 0
+    assert na_snap.temperature_c == 0.0
+    assert na_snap.power_watts == 0.0
+
+    with pytest.raises(ValueError, match="Expected >=8 CSV fields"):
+        parse_nvidia_smi_csv("RTX 4090, 100, 200")
+
+
+def test_parse_nvidia_smi_dmon_pcie() -> None:
+    fixture = (
+        "# gpu   rxpci   txpci\n"
+        "# Idx    MB/s    MB/s\n"
+        "    0   18500     410\n"
+    )
+    rx, tx = parse_nvidia_smi_dmon_pcie(fixture)
+    assert rx == pytest.approx(18_500_000_000.0)
+    assert tx == pytest.approx(410_000_000.0)
+
+
+def test_build_gpu_probe_mock_and_invalid() -> None:
+    probe = build_gpu_probe("mock")
+    assert probe.probe_name == "mock"
+    assert "RTX 4090" in probe.sample().name
+    with pytest.raises(ValueError, match="Unsupported probe mode"):
+        build_gpu_probe("invalid")
+
+
+def test_metrics_store_validation_and_prometheus() -> None:
+    store = MetricsStore(EngineMetrics(active_model='qwen"test', active_backend="open-jet"))
+    updated = store.update(
+        {
+            "decode_tok_s": 74.5,
+            "vram_hit_ratio": 0.85,
+            "ram_hit_ratio": 0.12,
+            "nvme_hit_ratio": 0.03,
+            "vram_requests_total": 100,
+        }
+    )
+    assert "decode_tok_s" in updated
+    prom = store.render_prometheus(MockGpuProbe().sample())
+    assert 'emoe_active_model_info{model="qwen\\"test",backend="open-jet"} 1' in prom
+    assert "emoe_decode_tokens_per_second 74.5" in prom
+    assert 'emoe_cache_tier_hit_ratio{tier="vram"} 0.85' in prom
+    assert 'emoe_cache_requests_total{tier="vram"} 100' in prom
+    assert "emoe_gpu_vram_total_bytes" in prom
+
+    for bad_payload in [
+        {"unknown_field": 1},
+        {"decode_tok_s": -1.0},
+        {"decode_tok_s": True},
+        {"vram_hit_ratio": 1.5},
+        {"vram_requests_total": 3.5},
+        {"active_model": 123},
+    ]:
+        with pytest.raises(ValueError):
+            store.update(bad_payload)
+
+
+def test_http_server_endpoints_and_ingest_limits() -> None:
+    server = create_server(host="127.0.0.1", port=0, probe=MockGpuProbe())
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["status"] == "ok"
+            assert health["gpu_probe"] == "mock"
+
+        with urllib.request.urlopen(f"{base}/metrics", timeout=5) as resp:
+            assert resp.status == 200
+            assert "text/plain" in resp.headers["Content-Type"]
+            body = resp.read().decode("utf-8")
+            assert "# TYPE emoe_decode_tokens_per_second gauge" in body
+
+        ingest_req = urllib.request.Request(
+            f"{base}/ingest",
+            data=json.dumps(
+                {
+                    "active_model": "deepseek-v4.1-flash-552b",
+                    "active_backend": "xolotl",
+                    "decode_tok_s": 12.4,
+                    "prefill_tok_s": 420.0,
+                    "ttft_s": 0.31,
+                    "vram_hit_ratio": 0.71,
+                    "ram_hit_ratio": 0.21,
+                    "nvme_hit_ratio": 0.08,
+                    "nvme_read_bytes_per_s": 6_400_000_000.0,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ingest_req, timeout=5) as resp:
+            assert resp.status == 200
+            res = json.loads(resp.read().decode("utf-8"))
+            assert res["status"] == "ok"
+
+        with urllib.request.urlopen(f"{base}/metrics.json", timeout=5) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+            assert snap["active_model"] == "deepseek-v4.1-flash-552b"
+            assert snap["engine"]["decode_tok_s"] == pytest.approx(12.4)
+
+        accept_req = urllib.request.Request(
+            f"{base}/metrics",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(accept_req, timeout=5) as resp:
+            snap2 = json.loads(resp.read().decode("utf-8"))
+            assert snap2["active_backend"] == "xolotl"
+
+        with urllib.request.urlopen(f"{base}/metrics?format=json", timeout=5) as resp:
+            snap3 = json.loads(resp.read().decode("utf-8"))
+            assert snap3["gpu"]["probe_source"] == "mock"
+
+        # Invalid JSON -> 400
+        bad_json = urllib.request.Request(
+            f"{base}/ingest",
+            data=b"{not-json",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_json, timeout=5)
+        assert exc_info.value.code == 400
+
+        # Oversized body (> 64 KiB) -> 413
+        too_big = urllib.request.Request(
+            f"{base}/ingest",
+            data=b"x" * (MAX_INGEST_BYTES + 1),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(too_big, timeout=5)
+        assert exc_info.value.code == 413
+
+        # Unknown path -> 404
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/nope", timeout=5)
+        assert exc_info.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

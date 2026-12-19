@@ -1,0 +1,19 @@
+[Unit]
+Description=emoe Automated Backend Benchmark Run
+After=network-online.target llama-swap.service emoe-telemetry.service
+Wants=llama-swap.service
+
+[Service]
+Type=oneshot
+User=emoe
+Group=emoe
+EnvironmentFile=-/etc/emoe/models.env
+Environment=PYTHONPATH=/opt/emoe/appliance
+ExecStart=/usr/bin/python3 -m bench --output-dir /var/lib/emoe-appliance/benchmarks --telemetry-url http://127.0.0.1:9108/ingest
+LimitMEMLOCK=infinity
+CPUSchedulingPolicy=other
+Nice=10
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/emoe-appliance/benchmarks
