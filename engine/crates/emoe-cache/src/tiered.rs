@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::policy::{select_ram_victim, select_vram_victim, RamEntry, SlruSegment, VramEntry};
+use crate::policy::{
+    select_ram_victim, select_vram_victim, RamEntry, SlruSegment, VramEntry, WARM_FREQ_THRESHOLD,
+};
 use crate::stats::CacheStats;
 use crate::types::{CacheConfig, ExpertId, ExpertMeta, Tier};
 
@@ -89,6 +91,20 @@ impl CacheInner {
             }
         }
         self.vram_pinned_used = pinned_used;
+        // Gently decay Tier 1 RAM frequencies so multi-hit warm experts survive cold bursts
+        // while phase shifts still demote stale experts.
+        let ram_factor = factor.powf(0.65).clamp(factor, 0.95);
+        let mut protected_used = 0u64;
+        for entry in self.ram.values_mut() {
+            entry.freq *= ram_factor;
+            if entry.segment == SlruSegment::Protected && entry.freq <= WARM_FREQ_THRESHOLD {
+                entry.segment = SlruSegment::Probationary;
+            }
+            if entry.segment == SlruSegment::Protected {
+                protected_used += entry.size_bytes;
+            }
+        }
+        self.ram_protected_used = protected_used;
         self.stats.decay_epochs += 1;
     }
 
@@ -121,7 +137,7 @@ impl CacheInner {
         }
     }
 
-    fn demote_ram_protected_if_over(&mut self, tick: u64) {
+    fn demote_ram_protected_if_over(&mut self) {
         let cap = self.ram_protected_budget();
         while self.ram_protected_used > cap {
             let candidate = self
@@ -133,20 +149,27 @@ impl CacheInner {
             let Some(id) = candidate else { break };
             if let Some(entry) = self.ram.get_mut(&id) {
                 entry.segment = SlruSegment::Probationary;
-                entry.last_access_tick = tick;
                 self.ram_protected_used = self.ram_protected_used.saturating_sub(entry.size_bytes);
             }
         }
     }
 
-    fn make_ram_room(&mut self, needed: u64) -> bool {
+    fn make_ram_room(&mut self, needed: u64, incoming_freq: f64, reject_if_colder: bool) -> bool {
         if needed > self.cfg.ram_budget_bytes {
             return false;
         }
+        let incoming_is_cold = incoming_freq <= WARM_FREQ_THRESHOLD;
         while self.ram_used + needed > self.cfg.ram_budget_bytes {
             let Some(victim_id) = select_ram_victim(self.ram.iter()) else {
                 return false;
             };
+            if reject_if_colder && incoming_is_cold {
+                if let Some(victim) = self.ram.get(&victim_id) {
+                    if victim.freq > WARM_FREQ_THRESHOLD {
+                        return false;
+                    }
+                }
+            }
             if let Some(victim) = self.ram.remove(&victim_id) {
                 self.ram_used = self.ram_used.saturating_sub(victim.size_bytes);
                 if victim.segment == SlruSegment::Protected {
@@ -180,20 +203,38 @@ impl CacheInner {
             }
             self.stats.evictions_vram += 1;
 
-            // Spill evicted VRAM expert down into Tier 1 RAM (SLRU probationary) if space allows.
-            if !self.ram.contains_key(&victim_id) && self.make_ram_room(victim.size_bytes) {
-                let tick = self.tick;
+            // Spill evicted VRAM expert down into Tier 1 RAM, preserving multi-hit warm
+            // experts in the protected segment and refusing to let a 1-hit cold miss evict one.
+            if !self.ram.contains_key(&victim_id)
+                && self.make_ram_room(victim.size_bytes, victim.freq, true)
+            {
+                let is_warm = victim.freq > WARM_FREQ_THRESHOLD;
+                let entry_tick = if is_warm {
+                    self.tick
+                } else {
+                    victim.last_access_tick
+                };
+                let segment = if is_warm && victim.size_bytes <= self.ram_protected_budget() {
+                    SlruSegment::Protected
+                } else {
+                    SlruSegment::Probationary
+                };
                 self.ram.insert(
                     victim_id,
                     RamEntry {
                         size_bytes: victim.size_bytes,
-                        last_access_tick: tick,
-                        segment: SlruSegment::Probationary,
+                        last_access_tick: entry_tick,
+                        freq: victim.freq,
+                        segment,
                         ref_count: 0,
                         zero_copy_slot: self.cfg.enable_zero_copy_ram_slots,
                     },
                 );
                 self.ram_used += victim.size_bytes;
+                if segment == SlruSegment::Protected {
+                    self.ram_protected_used += victim.size_bytes;
+                    self.demote_ram_protected_if_over();
+                }
             }
         }
         true
@@ -399,8 +440,12 @@ impl TieredCache {
             return PrefetchOutcome::AlreadyResident(Tier::Vram);
         }
         let tick = inner.tick;
+        let incoming_freq = inner.freq_table.get(&id).copied().unwrap_or(0.0);
         if let Some(entry) = inner.ram.get_mut(&id) {
             entry.last_access_tick = tick;
+            if incoming_freq > entry.freq {
+                entry.freq = incoming_freq;
+            }
             let promoted = if entry.segment == SlruSegment::Probationary {
                 entry.segment = SlruSegment::Protected;
                 let sz = entry.size_bytes;
@@ -410,11 +455,11 @@ impl TieredCache {
             };
             if let Some(sz) = promoted {
                 inner.ram_protected_used += sz;
-                inner.demote_ram_protected_if_over(tick);
+                inner.demote_ram_protected_if_over();
             }
             return PrefetchOutcome::AlreadyResident(Tier::Ram);
         }
-        if !inner.make_ram_room(meta.size_bytes) {
+        if !inner.make_ram_room(meta.size_bytes, incoming_freq, true) {
             return PrefetchOutcome::SkippedNoSpace;
         }
         let zero_copy_slot = inner.cfg.enable_zero_copy_ram_slots;
@@ -423,6 +468,7 @@ impl TieredCache {
             RamEntry {
                 size_bytes: meta.size_bytes,
                 last_access_tick: tick,
+                freq: incoming_freq,
                 segment: SlruSegment::Probationary,
                 ref_count: 0,
                 zero_copy_slot,

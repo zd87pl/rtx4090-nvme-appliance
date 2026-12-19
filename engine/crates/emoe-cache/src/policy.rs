@@ -17,10 +17,17 @@ pub(crate) enum SlruSegment {
     Protected,
 }
 
+/// Number of LRU-tail candidates compared when selecting a Tier 1 RAM victim.
+pub(crate) const RAM_EVICT_SAMPLE_K: usize = 4;
+
+/// Decayed access frequency above this threshold marks an expert as multi-hit warm.
+pub(crate) const WARM_FREQ_THRESHOLD: f64 = 1.0 + 1e-9;
+
 #[derive(Debug, Clone)]
 pub(crate) struct RamEntry {
     pub size_bytes: u64,
     pub last_access_tick: u64,
+    pub freq: f64,
     pub segment: SlruSegment,
     pub ref_count: u32,
     pub zero_copy_slot: bool,
@@ -69,35 +76,70 @@ pub(crate) fn select_vram_victim<'a>(
     }
 }
 
+fn insert_lru_tail(
+    tail: &mut [(ExpertId, u64, f64); RAM_EVICT_SAMPLE_K],
+    len: &mut usize,
+    item: (ExpertId, u64, f64),
+) {
+    if *len < RAM_EVICT_SAMPLE_K {
+        tail[*len] = item;
+        *len += 1;
+        return;
+    }
+    let mut max_idx = 0;
+    for i in 1..RAM_EVICT_SAMPLE_K {
+        if (tail[i].1, tail[i].0) > (tail[max_idx].1, tail[max_idx].0) {
+            max_idx = i;
+        }
+    }
+    if (item.1, item.0) < (tail[max_idx].1, tail[max_idx].0) {
+        tail[max_idx] = item;
+    }
+}
+
+fn pick_tail_victim(
+    tail: &[(ExpertId, u64, f64); RAM_EVICT_SAMPLE_K],
+    len: usize,
+) -> Option<ExpertId> {
+    tail[..len]
+        .iter()
+        .min_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .map(|(id, _, _)| *id)
+}
+
 /// Select the eviction victim in Tier 1 (RAM SLRU):
-/// evicts LRU from probationary segment first; falls back to protected LRU if needed.
+/// compares up to `RAM_EVICT_SAMPLE_K` oldest (LRU-tail) candidates in the probationary segment
+/// and evicts the one with the lowest decayed access frequency (ties broken by oldest tick).
+/// Falls back to the protected segment only if no probationary candidate is eligible.
 pub(crate) fn select_ram_victim<'a>(
     entries: impl Iterator<Item = (&'a ExpertId, &'a RamEntry)>,
 ) -> Option<ExpertId> {
-    let mut best_prob: Option<(ExpertId, u64)> = None;
-    let mut best_prot: Option<(ExpertId, u64)> = None;
+    let sentinel = (ExpertId::new(u32::MAX, u32::MAX), u64::MAX, f64::INFINITY);
+    let mut prob_tail = [sentinel; RAM_EVICT_SAMPLE_K];
+    let mut prob_len = 0usize;
+    let mut prot_tail = [sentinel; RAM_EVICT_SAMPLE_K];
+    let mut prot_len = 0usize;
 
     for (&id, e) in entries {
         if e.ref_count > 0 {
             continue;
         }
+        let item = (id, e.last_access_tick, e.freq);
         match e.segment {
-            SlruSegment::Probationary => match best_prob {
-                None => best_prob = Some((id, e.last_access_tick)),
-                Some((_, bt)) if e.last_access_tick < bt => {
-                    best_prob = Some((id, e.last_access_tick))
-                }
-                _ => {}
-            },
-            SlruSegment::Protected => match best_prot {
-                None => best_prot = Some((id, e.last_access_tick)),
-                Some((_, bt)) if e.last_access_tick < bt => {
-                    best_prot = Some((id, e.last_access_tick))
-                }
-                _ => {}
-            },
+            SlruSegment::Probationary => insert_lru_tail(&mut prob_tail, &mut prob_len, item),
+            SlruSegment::Protected => insert_lru_tail(&mut prot_tail, &mut prot_len, item),
         }
     }
 
-    best_prob.or(best_prot).map(|(id, _)| id)
+    if prob_len > 0 {
+        pick_tail_victim(&prob_tail, prob_len)
+    } else if prot_len > 0 {
+        pick_tail_victim(&prot_tail, prot_len)
+    } else {
+        None
+    }
 }
