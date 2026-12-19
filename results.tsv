@@ -1,0 +1,7 @@
+commit	attempt_id	status	metric	summary
+26bfbfa	a0	baseline	25.3518	Initial baseline before ratchet optimizations
+26bfbfa	a1	discard	24.1476	Added EWMA accuracy confidence gating with hysteresis and shadow-tracked recovery in LookaheadPrefetcher alongside Laplace smoothing and miss-streak-triggered f
+26bfbfa	a2	discard	25.1287	Added pin hysteresis (lowered unpin threshold and margin-gated hot-expert pin swaps), decayed-frequency/age VRAM victim scoring (`freq / (age + alpha)`), and SL
+953e669	a3	keep	25.4991	Replaced the flat `min_speedup_ratio` hysteresis check in `SpeculativeGate::choose_draft_len` with a miss-risk-adjusted threshold (`1.0 + base_margin * (0.25 + 
+953e669	a4	discard	25.3727	Added event-scaled per-layer marginal priors with Empirical Bayes transition smoothing (`PRIOR_STRENGTH = 4.0`) and excess-lift multi-source aggregation in `Tra
+953e669	a5	discard	25.3537	Added prefetch-aware RAM SLRU admission and eviction (`prefetched` tracking, warm/pinned VRAM spill promotion to Protected, demand-history gating on prefetch-dr
