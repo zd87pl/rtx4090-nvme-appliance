@@ -1,0 +1,10 @@
+[package]
+name = "emoe-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "4096-byte aligned .emoe expert-major binary format, checksums, GGUF v2/v3 repacker, and synthetic MoE generator"
+
+[lints]
+workspace = true

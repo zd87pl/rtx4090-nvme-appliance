@@ -1,0 +1,27 @@
+[package]
+name = "emoe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified emoe CLI (pack, verify, inspect, sim, bench-io) plus emoe-pack and emoe-sim binaries"
+
+[[bin]]
+name = "emoe"
+path = "src/main.rs"
+
+[[bin]]
+name = "emoe-pack"
+path = "src/bin/emoe_pack.rs"
+
+[[bin]]
+name = "emoe-sim"
+path = "src/bin/emoe_sim.rs"
+
+[dependencies]
+emoe-format = { path = "../emoe-format" }
+emoe-io = { path = "../emoe-io" }
+emoe-sim = { path = "../emoe-sim" }
+
+[lints]
+workspace = true

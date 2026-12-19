@@ -1,0 +1,10 @@
+[package]
+name = "emoe-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Adaptive 3-tier VRAM/RAM/NVMe expert cache with hybrid LRU+LFU pinning, SLRU RAM tier, and refcounted SlotGuard"
+
+[lints]
+workspace = true

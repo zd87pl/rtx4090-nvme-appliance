@@ -1,0 +1,13 @@
+[package]
+name = "emoe-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Aligned pinned buffers, async IoBackend (Linux io_uring + O_DIRECT + POSIX pread), StagingRing, and GPU H2D transfer abstraction"
+
+[dependencies]
+emoe-format = { path = "../emoe-format" }
+
+[lints]
+workspace = true

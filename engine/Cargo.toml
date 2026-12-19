@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emoe-format",
+    "crates/emoe-io",
+    "crates/emoe-cache",
+    "crates/emoe-prefetch",
+    "crates/emoe-speculative",
+    "crates/emoe-cuda-ffi",
+    "crates/emoe-sim",
+    "crates/emoe-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+repository = "https://github.com/zd87pl/rtx4090-nvme-appliance"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
