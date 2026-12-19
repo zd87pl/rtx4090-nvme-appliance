@@ -58,6 +58,25 @@ impl SpeculativeGate {
         &self.params
     }
 
+    /// Computes a miss-risk-adjusted speedup threshold anchored at `cfg.min_speedup_ratio`.
+    /// Relaxes hysteresis slightly when VRAM/RAM-hot and uncongested so borderline positive
+    /// steps are not gated down unnecessarily, while tightening the margin as NVMe miss rate
+    /// and queue pressure rise to keep cold/adversarial workloads safely at `K=0`.
+    fn effective_min_speedup_ratio(&self, inputs: GateInputs) -> f64 {
+        if self.cfg.min_speedup_ratio <= 1.0 {
+            return self.cfg.min_speedup_ratio;
+        }
+        let h0 = inputs.estimated_vram_hit_rate.clamp(0.0, 1.0);
+        let h1 = inputs.estimated_ram_hit_rate.clamp(0.0, 1.0 - h0);
+        let h2 = (1.0 - h0 - h1).max(0.0);
+        let q = inputs.nvme_queue_pressure.clamp(0.0, 1.0);
+
+        let risk = (h2 * (1.0 + q)).clamp(0.0, 1.0);
+        let base_margin = self.cfg.min_speedup_ratio - 1.0;
+        let scale = (0.25 + 3.0 * risk).clamp(0.25, 2.50);
+        1.0 + base_margin * scale
+    }
+
     pub fn choose_draft_len(&self, inputs: GateInputs) -> GateDecision {
         let cov_ram = (inputs.prefetch_coverage * 0.90).clamp(0.0, 0.90);
         let cov_nvme = (inputs.prefetch_coverage * 0.60).clamp(0.0, 0.65);
@@ -98,8 +117,9 @@ impl SpeculativeGate {
         } else {
             1.0
         };
+        let min_ratio = self.effective_min_speedup_ratio(inputs);
 
-        if best_k > 0 && ratio >= self.cfg.min_speedup_ratio {
+        if best_k > 0 && ratio >= min_ratio {
             GateDecision {
                 chosen_k: best_k,
                 predicted_tok_s: best_tok_s,
