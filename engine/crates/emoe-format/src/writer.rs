@@ -98,6 +98,20 @@ impl EmoeWriter {
         tensor_flags: u32,
         payload: &[u8],
     ) -> Result<SlabEntry, FormatError> {
+        self.write_slab_with_reserved(layer_id, expert_id, quant_type, tensor_flags, 0, payload)
+    }
+
+    /// Write one expert slab with explicit `SlabEntry.reserved` metadata (used for per-role
+    /// mixed-quant encoding when `SLAB_FLAG_MIXED_QUANT` is set).
+    pub fn write_slab_with_reserved(
+        &mut self,
+        layer_id: u32,
+        expert_id: u32,
+        quant_type: u32,
+        tensor_flags: u32,
+        reserved: u32,
+        payload: &[u8],
+    ) -> Result<SlabEntry, FormatError> {
         let align = self.cfg.alignment;
         if !is_aligned(self.cursor, align) {
             return Err(FormatError::AlignmentError(format!(
@@ -124,7 +138,7 @@ impl EmoeWriter {
             crc32c: crc,
             quant_type,
             tensor_flags,
-            reserved: 0,
+            reserved,
         };
 
         self.file.write_all(payload)?;
