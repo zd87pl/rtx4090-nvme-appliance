@@ -39,7 +39,11 @@ typedef enum emoe_quant_type {
     EMOE_Q_Q4_K = 5,
     EMOE_Q_Q2_K = 6,
     EMOE_Q_IQ2_XXS = 7,
-    EMOE_Q_Q6_K = 8
+    EMOE_Q_Q5_K = 8,
+    EMOE_Q_Q6_K = 9,
+    EMOE_Q_IQ2_XS = 10,
+    EMOE_Q_IQ3_XXS = 11,
+    EMOE_Q_IQ4_XS = 12
 } emoe_quant_type_t;
 
 typedef struct emoe_device_info {
