@@ -66,12 +66,12 @@ unsafe fn crc32c_update_sse42(mut crc: u32, mut bytes: &[u8]) -> u32 {
         let word = u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]);
-        crc64 = unsafe { _mm_crc32_u64(crc64, word) };
+        crc64 = _mm_crc32_u64(crc64, word);
         bytes = &bytes[8..];
     }
     crc = crc64 as u32;
     for &b in bytes {
-        crc = unsafe { _mm_crc32_u8(crc, b) };
+        crc = _mm_crc32_u8(crc, b);
     }
     crc
 }
