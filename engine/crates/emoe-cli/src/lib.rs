@@ -1,21 +1,27 @@
 //! Shared command dispatcher for `emoe`, `emoe-pack`, and `emoe-sim`.
 
 pub mod args;
+pub mod bench;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use emoe_format::{
     generate_synthetic_emoe, hex_digest, repack_gguf_to_emoe, EmoeReader, QuantType, RepackOptions,
-    SyntheticModelConfig,
+    SplitMix64, SyntheticModelConfig,
 };
 use emoe_io::{
-    IoBackend, LinuxDirectIoBackend, LinuxIoUringBackend, PosixPreadBackend, StagingRing,
+    IoBackend, IoError, LinuxDirectIoBackend, LinuxIoUringBackend, PosixPreadBackend, StagingRing,
+    PAGE_ALIGN,
 };
 use emoe_sim::json::JsonWriter;
 use emoe_sim::{run_simulation, SimConfig, WorkloadKind};
 
 use crate::args::ArgCursor;
+use crate::bench::{
+    build_zipf_cdf, compute_slot_count, parse_positive_usize_csv, run_host_pcie_bench,
+    select_read_op, IoAccessMode, LatencyHistogram, ThroughputUnits, DEFAULT_PCIE_SIZES,
+};
 
 pub fn run_cli(raw_args: Vec<String>, forced_subcmd: Option<&str>) -> i32 {
     let mut iter = raw_args.into_iter();
@@ -51,6 +57,7 @@ pub fn run_cli(raw_args: Vec<String>, forced_subcmd: Option<&str>) -> i32 {
         "inspect" => cmd_inspect(rest),
         "sim" => cmd_sim(rest),
         "bench-io" => cmd_bench_io(rest),
+        "bench-pcie" => cmd_bench_pcie(rest),
         other => Err(format!(
             "unknown subcommand '{other}'. Run '{bin} --help' for usage."
         )),
@@ -81,7 +88,8 @@ SUBCOMMANDS:
   verify     Verify .emoe header CRC32C, slab alignment/CRC32C, and optional SHA-256
   inspect    Print .emoe header metadata, slab summary, and router prior count
   sim        Run end-to-end 3-tier cache + prefetcher + speculative decode simulation
-  bench-io   Benchmark aligned async reads against an .emoe archive using StagingRing"
+  bench-io   Benchmark aligned async reads against an .emoe archive using StagingRing
+  bench-pcie Benchmark host pageable vs mlock-pinned staging bandwidth (CUDA probe hook)"
     );
 }
 
@@ -371,16 +379,21 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
     let mut c = ArgCursor::new(rest);
     let mut cfg = SimConfig::default();
     let mut json_out = false;
+    let mut tokens_explicit = false;
+    let mut workload_explicit = false;
+    let mut layers_explicit = false;
+    let mut experts_explicit = false;
 
     while let Some(arg) = c.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
                     "USAGE: emoe sim [--model <file.emoe>] \
-[--workload zipf-markov|phase-shift|uniform-adversarial] [--tokens N] \
+[--workload zipf-markov|phase-shift|uniform-adversarial|trace] [--tokens N] \
 [--layers L] [--experts E] [--top-k K] [--vram-ratio R] [--ram-ratio R] \
 [--nvme-gbps G] [--pcie-gbps G] [--vram-gbps G] [--sim-slab-mb M] \
-[--staging-mb M] [--seed S] [--no-prefetch] [--no-real-io] [--json]"
+[--staging-mb M] [--seed S] [--hw-profile <profile.json>] [--trace <trace.jsonl>] \
+[--no-prefetch] [--no-real-io] [--json]"
                 );
                 return Err("__HELP__".into());
             }
@@ -388,10 +401,20 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
             "--workload" => {
                 let w = c.next_value("--workload")?;
                 cfg.workload = w.parse::<WorkloadKind>()?;
+                workload_explicit = true;
             }
-            "--tokens" => cfg.tokens = c.parse_value("--tokens")?,
-            "--layers" => cfg.num_layers = c.parse_value("--layers")?,
-            "--experts" => cfg.num_experts = c.parse_value("--experts")?,
+            "--tokens" => {
+                cfg.tokens = c.parse_value("--tokens")?;
+                tokens_explicit = true;
+            }
+            "--layers" => {
+                cfg.num_layers = c.parse_value("--layers")?;
+                layers_explicit = true;
+            }
+            "--experts" => {
+                cfg.num_experts = c.parse_value("--experts")?;
+                experts_explicit = true;
+            }
             "--top-k" => cfg.top_k = c.parse_value("--top-k")?,
             "--vram-ratio" => cfg.vram_ratio = c.parse_value("--vram-ratio")?,
             "--ram-ratio" => cfg.ram_ratio = c.parse_value("--ram-ratio")?,
@@ -407,10 +430,32 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
                 cfg.staging_bytes = mb.max(1) * 1024 * 1024;
             }
             "--seed" => cfg.seed = c.parse_value("--seed")?,
+            "--hw-profile" => {
+                cfg.hw_profile_path = Some(PathBuf::from(c.next_value("--hw-profile")?));
+            }
+            "--trace" => {
+                cfg.trace_path = Some(PathBuf::from(c.next_value("--trace")?));
+            }
             "--no-prefetch" => cfg.enable_prefetch = false,
             "--no-real-io" => cfg.enable_real_io = false,
             "--json" => json_out = true,
             other => return Err(format!("unknown flag for sim: {other}")),
+        }
+    }
+
+    if cfg.trace_path.is_some() {
+        if workload_explicit && cfg.workload != WorkloadKind::Trace {
+            return Err(format!(
+                "--trace conflicts with --workload {} (omit --workload or pass --workload trace)",
+                cfg.workload
+            ));
+        }
+        cfg.workload = WorkloadKind::Trace;
+        if tokens_explicit {
+            cfg.trace_limit_tokens = Some(cfg.tokens);
+        }
+        if cfg.model_path.is_none() && (layers_explicit || experts_explicit) {
+            cfg.trace_bounds = Some((cfg.num_layers, cfg.num_experts));
         }
     }
 
@@ -423,104 +468,201 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
-    let mut c = ArgCursor::new(rest);
-    let mut model: Option<PathBuf> = None;
-    let mut backend_kind = if cfg!(target_os = "linux") {
-        "io-uring".to_string()
-    } else {
-        "posix-nocache".to_string()
-    };
-    let mut iterations = 64usize;
-    let mut workers = 4usize;
-    let mut queue_depth = 32usize;
-    let mut staging_mb = 64usize;
-    let mut verify_crc = false;
-    let mut json_out = false;
+struct BenchIoRun {
+    backend_name: String,
+    direct_io: bool,
+    pinned: bool,
+    pinned_slots: usize,
+    mode: IoAccessMode,
+    queue_depth: usize,
+    iterations: usize,
+    bytes_read: u64,
+    elapsed_ms: f64,
+    units: ThroughputUnits,
+    iops: f64,
+    latency: LatencyHistogram,
+    staging_slots: usize,
+    staging_slot_bytes: usize,
+    staging_peak_in_use: usize,
+    staging_stalls: u64,
+}
 
-    while let Some(arg) = c.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "USAGE: emoe bench-io --model <file.emoe> \
-[--backend posix|posix-nocache|o-direct|io-uring] [--iterations N] \
-[--workers W] [--queue-depth Q] [--staging-mb M] [--verify-crc] [--json]"
-                );
-                return Err("__HELP__".into());
-            }
-            "--model" => model = Some(PathBuf::from(c.next_value("--model")?)),
-            "--backend" => backend_kind = c.next_value("--backend")?,
-            "--iterations" => iterations = c.parse_value("--iterations")?,
-            "--workers" => workers = c.parse_value("--workers")?,
-            "--queue-depth" => queue_depth = c.parse_value("--queue-depth")?,
-            "--staging-mb" => staging_mb = c.parse_value("--staging-mb")?,
-            "--verify-crc" => verify_crc = true,
-            "--json" => json_out = true,
-            other => return Err(format!("unknown flag for bench-io: {other}")),
-        }
+impl BenchIoRun {
+    fn write_json_obj(&self, j: &mut JsonWriter) {
+        j.begin_obj();
+        j.kv_str("backend", &self.backend_name);
+        j.kv_str("mode", self.mode.as_str());
+        j.kv_u64("queue_depth", self.queue_depth as u64);
+        j.kv_bool("direct_io", self.direct_io);
+        j.kv_bool("pinned", self.pinned);
+        j.kv_u64("pinned_slots", self.pinned_slots as u64);
+        j.kv_u64("iterations", self.iterations as u64);
+        j.kv_u64("bytes_read", self.bytes_read);
+        j.kv_f64("elapsed_ms", self.elapsed_ms);
+        j.kv_f64("bytes_per_s", self.units.bytes_per_s);
+        j.kv_f64("throughput_mb_s", self.units.mb_s);
+        j.kv_f64("throughput_mib_s", self.units.mib_s);
+        j.kv_f64("throughput_gb_s", self.units.gb_s);
+        j.kv_f64("iops", self.iops);
+        j.key("latency_us");
+        j.begin_obj();
+        self.latency.write_json_fields(j);
+        j.end_obj();
+        j.kv_u64("staging_slots", self.staging_slots as u64);
+        j.kv_u64("staging_slot_bytes", self.staging_slot_bytes as u64);
+        j.kv_u64("staging_peak_in_use", self.staging_peak_in_use as u64);
+        j.kv_u64("staging_stalls", self.staging_stalls);
+        j.end_obj();
     }
 
-    let path = model.ok_or_else(|| "bench-io requires --model <file.emoe>".to_string())?;
-    let reader = EmoeReader::open(&path).map_err(|e| format!("open failed: {e}"))?;
-    if reader.slabs().is_empty() {
-        return Err("archive contains zero slabs".into());
+    fn format_line(&self) -> String {
+        format!(
+            "bench-io [{} | mode={} | qd={} | direct_io={} | pin={}]: {} reads, {:.2} MiB in {:.2} ms ({:.1} MB/s, {:.1} MiB/s, {:.0} IOPS) | p50={:.1}us p95={:.1}us p99={:.1}us p999={:.1}us | staging peak={}/{}",
+            self.backend_name,
+            self.mode,
+            self.queue_depth,
+            self.direct_io,
+            self.pinned,
+            self.iterations,
+            self.bytes_read as f64 / (1024.0 * 1024.0),
+            self.elapsed_ms,
+            self.units.mb_s,
+            self.units.mib_s,
+            self.iops,
+            self.latency.p50_us,
+            self.latency.p95_us,
+            self.latency.p99_us,
+            self.latency.p999_us,
+            self.staging_peak_in_use,
+            self.staging_slots
+        )
     }
+}
 
-    let backend: Box<dyn IoBackend> = match backend_kind.as_str() {
+struct BenchIoOpts<'a> {
+    path: &'a PathBuf,
+    reader: &'a EmoeReader,
+    backend_kind: &'a str,
+    mode: IoAccessMode,
+    iterations: usize,
+    workers: usize,
+    queue_depth: usize,
+    staging_mb_explicit: Option<usize>,
+    pin: bool,
+    no_direct: bool,
+    verify_crc: bool,
+    seed: u64,
+}
+
+fn run_single_bench_io(opts: &BenchIoOpts<'_>) -> Result<BenchIoRun, String> {
+    let BenchIoOpts {
+        path,
+        reader,
+        backend_kind,
+        mode,
+        iterations,
+        workers,
+        queue_depth,
+        staging_mb_explicit,
+        pin,
+        no_direct,
+        verify_crc,
+        seed,
+    } = *opts;
+    let backend: Box<dyn IoBackend> = match backend_kind {
         "posix" => Box::new(
-            PosixPreadBackend::open(&path, workers, queue_depth, false)
+            PosixPreadBackend::open(path, workers, queue_depth, false)
                 .map_err(|e| e.to_string())?,
         ),
         "posix-nocache" => Box::new(
-            PosixPreadBackend::open(&path, workers, queue_depth, true)
+            PosixPreadBackend::open(path, workers, queue_depth, !no_direct)
                 .map_err(|e| e.to_string())?,
         ),
-        "o-direct" => Box::new(
-            LinuxDirectIoBackend::open(&path, workers, queue_depth).map_err(|e| e.to_string())?,
-        ),
+        "o-direct" => {
+            if no_direct {
+                return Err(
+                    "--no-direct is incompatible with --backend o-direct (use posix or io-uring)"
+                        .into(),
+                );
+            }
+            Box::new(
+                LinuxDirectIoBackend::open(path, workers, queue_depth)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
         "io-uring" => Box::new(
-            LinuxIoUringBackend::open(&path, queue_depth, true).map_err(|e| e.to_string())?,
+            LinuxIoUringBackend::open(path, queue_depth, !no_direct).map_err(|e| e.to_string())?,
         ),
         other => return Err(format!("unknown backend '{other}'")),
     };
 
-    let max_slab = reader
-        .slabs()
-        .iter()
-        .map(|s| s.padded_bytes as usize)
-        .max()
-        .unwrap_or(4096)
-        .max(4096);
-    let slot_count = 4usize.max(((staging_mb * 1024 * 1024) / max_slab).clamp(2, 16));
-    let ring = StagingRing::new(slot_count, max_slab, false).map_err(|e| e.to_string())?;
+    let unit_bytes = if mode == IoAccessMode::Random4k {
+        PAGE_ALIGN
+    } else {
+        reader
+            .slabs()
+            .iter()
+            .map(|s| s.padded_bytes as usize)
+            .max()
+            .unwrap_or(PAGE_ALIGN)
+            .max(PAGE_ALIGN)
+    };
+    let slot_count = compute_slot_count(staging_mb_explicit, queue_depth, unit_bytes, iterations);
+    let ring = StagingRing::new(slot_count, unit_bytes, pin).map_err(|e| e.to_string())?;
+    let zipf_cdf = if mode == IoAccessMode::Zipf {
+        build_zipf_cdf(reader.slabs().len(), 1.25)
+    } else {
+        Vec::new()
+    };
+    let mut rng = SplitMix64::new(seed);
 
     let mut total_bytes = 0u64;
     let mut completed = 0usize;
     let mut submitted = 0usize;
+    let mut inflight = 0usize;
     let mut polled = Vec::with_capacity(queue_depth);
+    let mut latencies_ns = Vec::with_capacity(iterations);
     let start = Instant::now();
 
     while completed < iterations {
-        while submitted < iterations {
+        while submitted < iterations && inflight < queue_depth {
             let Some((slot_idx, req_id)) = ring.try_acquire_for_read() else {
                 break;
             };
-            let slab = &reader.slabs()[submitted % reader.slabs().len()];
-            let crc = if verify_crc && reader.header().has_slab_crc32c() {
-                Some((slab.crc32c, slab.payload_bytes as usize))
-            } else {
-                None
-            };
+            let planned = select_read_op(
+                mode,
+                submitted,
+                reader.slabs(),
+                &mut rng,
+                &zipf_cdf,
+                verify_crc && reader.header().has_slab_crc32c(),
+            );
             match ring.submit_read(
                 backend.as_ref(),
                 slot_idx,
                 req_id,
-                slab.file_offset,
-                slab.padded_bytes as usize,
-                crc,
+                planned.file_offset,
+                planned.read_len,
+                planned.crc,
             ) {
-                Ok(()) => submitted += 1,
-                Err(_) => break,
+                Ok(()) => {
+                    submitted += 1;
+                    inflight += 1;
+                }
+                Err(IoError::QueueFull) => {
+                    if inflight == 0 {
+                        return Err(format!(
+                            "submit_read failed with QueueFull while zero requests are inflight (qd={queue_depth})"
+                        ));
+                    }
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "submit_read failed (step={submitted}, offset={}, len={}): {e}",
+                        planned.file_offset, planned.read_len
+                    ));
+                }
             }
         }
 
@@ -529,53 +671,417 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
             if let Some(c) = backend.wait_one(Duration::from_secs(2)) {
                 polled.push(c);
             } else {
-                return Err("timed out waiting for async I/O completion".into());
+                return Err(format!(
+                    "timed out waiting for async I/O completion (completed={completed}/{iterations}, inflight={inflight})"
+                ));
             }
         }
 
         for comp in polled.drain(..) {
-            comp.result.map_err(|e| format!("async read failed: {e}"))?;
+            inflight = inflight.saturating_sub(1);
+            if let Err(e) = comp.result {
+                ring.release_slot(comp.slot_idx);
+                return Err(format!("async read failed (req_id={}): {e}", comp.req_id));
+            }
             ring.mark_read_complete(comp.slot_idx, comp.bytes_read)
                 .map_err(|e| e.to_string())?;
             ring.release_slot(comp.slot_idx);
             total_bytes += comp.bytes_read as u64;
+            latencies_ns.push(comp.elapsed_ns);
             completed += 1;
         }
     }
 
     let elapsed_s = start.elapsed().as_secs_f64().max(1e-9);
-    let mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed_s;
+    let units = ThroughputUnits::from_bytes_and_secs(total_bytes, elapsed_s);
     let iops = completed as f64 / elapsed_s;
+    let latency = LatencyHistogram::from_nanos(&latencies_ns);
     let st = ring.stats();
 
-    if json_out {
-        let mut j = JsonWriter::new();
-        j.begin_obj();
-        j.kv_str("backend", backend.backend_name());
-        j.kv_bool("direct_io", backend.supports_direct_io());
-        j.kv_u64("iterations", completed as u64);
-        j.kv_u64("bytes_read", total_bytes);
-        j.kv_f64("elapsed_ms", elapsed_s * 1000.0);
-        j.kv_f64("throughput_mb_s", mb_s);
-        j.kv_f64("iops", iops);
-        j.kv_u64("staging_slots", st.slot_count as u64);
-        j.kv_u64("staging_peak_in_use", st.peak_in_use as u64);
-        j.kv_u64("staging_stalls", st.backpressure_stalls);
-        j.end_obj();
-        println!("{}", j.finish());
+    Ok(BenchIoRun {
+        backend_name: backend.backend_name().to_string(),
+        direct_io: backend.supports_direct_io(),
+        pinned: pin && st.pinned_slots == st.slot_count,
+        pinned_slots: st.pinned_slots,
+        mode,
+        queue_depth,
+        iterations: completed,
+        bytes_read: total_bytes,
+        elapsed_ms: elapsed_s * 1000.0,
+        units,
+        iops,
+        latency,
+        staging_slots: st.slot_count,
+        staging_slot_bytes: st.slot_bytes,
+        staging_peak_in_use: st.peak_in_use,
+        staging_stalls: st.backpressure_stalls,
+    })
+}
+
+fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
+    let mut c = ArgCursor::new(rest);
+    let mut model: Option<PathBuf> = None;
+    let mut backend_kind = if cfg!(target_os = "linux") {
+        "io-uring".to_string()
     } else {
-        println!(
-            "bench-io [{} | direct_io={}]: {} reads, {:.2} MiB in {:.2} ms ({:.1} MB/s, {:.0} IOPS) | staging peak={}/{}",
-            backend.backend_name(),
-            backend.supports_direct_io(),
-            completed,
-            total_bytes as f64 / (1024.0 * 1024.0),
-            elapsed_s * 1000.0,
-            mb_s,
-            iops,
-            st.peak_in_use,
-            st.slot_count
-        );
+        "posix-nocache".to_string()
+    };
+    let mut mode = IoAccessMode::Seq;
+    let mut iterations = 64usize;
+    let mut workers = 4usize;
+    let mut queue_depth = 32usize;
+    let mut qd_sweep: Option<Vec<usize>> = None;
+    let mut staging_mb_explicit: Option<usize> = None;
+    let mut pin = false;
+    let mut no_direct = false;
+    let mut verify_crc = false;
+    let mut seed = 42u64;
+    let mut json_out = false;
+
+    while let Some(arg) = c.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: emoe bench-io --model <file.emoe> \
+[--backend posix|posix-nocache|o-direct|io-uring] [--mode seq|rand|zipf|4k] \
+[--iterations N] [--workers W] [--queue-depth Q] [--qd-sweep Q1,Q2,...] \
+[--staging-mb M] [--pin] [--no-direct] [--verify-crc] [--seed S] [--json]"
+                );
+                return Err("__HELP__".into());
+            }
+            "--model" => model = Some(PathBuf::from(c.next_value("--model")?)),
+            "--backend" => backend_kind = c.next_value("--backend")?,
+            "--mode" => {
+                let raw = c.next_value("--mode")?;
+                mode = raw.parse::<IoAccessMode>()?;
+            }
+            "--iterations" => iterations = c.parse_value("--iterations")?,
+            "--workers" => workers = c.parse_value("--workers")?,
+            "--queue-depth" => queue_depth = c.parse_value("--queue-depth")?,
+            "--qd-sweep" => {
+                let raw = c.next_value("--qd-sweep")?;
+                qd_sweep = Some(parse_positive_usize_csv(&raw, "--qd-sweep")?);
+            }
+            "--staging-mb" => staging_mb_explicit = Some(c.parse_value("--staging-mb")?),
+            "--pin" => pin = true,
+            "--no-direct" => no_direct = true,
+            "--verify-crc" => verify_crc = true,
+            "--seed" => seed = c.parse_value("--seed")?,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag for bench-io: {other}")),
+        }
+    }
+
+    if iterations == 0 {
+        return Err("--iterations must be >= 1".into());
+    }
+    if queue_depth == 0 {
+        return Err("--queue-depth must be >= 1".into());
+    }
+    if verify_crc && mode == IoAccessMode::Random4k {
+        return Err("--verify-crc is incompatible with --mode 4k partial-slab reads".into());
+    }
+
+    let path = model.ok_or_else(|| "bench-io requires --model <file.emoe>".to_string())?;
+    let reader = EmoeReader::open(&path).map_err(|e| format!("open failed: {e}"))?;
+    if reader.slabs().is_empty() {
+        return Err("archive contains zero slabs".into());
+    }
+
+    if let Some(qds) = qd_sweep {
+        let mut runs = Vec::with_capacity(qds.len());
+        for qd in qds {
+            runs.push(run_single_bench_io(&BenchIoOpts {
+                path: &path,
+                reader: &reader,
+                backend_kind: &backend_kind,
+                mode,
+                iterations,
+                workers,
+                queue_depth: qd,
+                staging_mb_explicit,
+                pin,
+                no_direct,
+                verify_crc,
+                seed,
+            })?);
+        }
+        if json_out {
+            let mut j = JsonWriter::new();
+            j.begin_obj();
+            j.kv_u64("schema_version", 1);
+            j.kv_str("backend", &runs[0].backend_name);
+            j.kv_str("mode", mode.as_str());
+            j.kv_bool("direct_io", runs[0].direct_io);
+            j.kv_bool("pinned", runs.iter().all(|r| r.pinned));
+            j.key("results");
+            j.begin_arr();
+            for run in &runs {
+                run.write_json_obj(&mut j);
+            }
+            j.end_arr();
+            j.end_obj();
+            println!("{}", j.finish());
+        } else {
+            for run in &runs {
+                println!("{}", run.format_line());
+            }
+            if let Some(best) = runs
+                .iter()
+                .max_by(|a, b| a.units.bytes_per_s.total_cmp(&b.units.bytes_per_s))
+            {
+                println!(
+                    "peak: qd={} ({:.1} MB/s, {:.1} MiB/s, p99={:.1}us)",
+                    best.queue_depth, best.units.mb_s, best.units.mib_s, best.latency.p99_us
+                );
+            }
+        }
+    } else {
+        let run = run_single_bench_io(&BenchIoOpts {
+            path: &path,
+            reader: &reader,
+            backend_kind: &backend_kind,
+            mode,
+            iterations,
+            workers,
+            queue_depth,
+            staging_mb_explicit,
+            pin,
+            no_direct,
+            verify_crc,
+            seed,
+        })?;
+        if json_out {
+            let mut j = JsonWriter::new();
+            run.write_json_obj(&mut j);
+            println!("{}", j.finish());
+        } else {
+            println!("{}", run.format_line());
+        }
     }
     Ok(())
+}
+
+fn cmd_bench_pcie(rest: Vec<String>) -> Result<(), String> {
+    let mut c = ArgCursor::new(rest);
+    let mut sizes: Vec<usize> = DEFAULT_PCIE_SIZES.to_vec();
+    let mut iterations = 16usize;
+    let mut json_out = false;
+
+    while let Some(arg) = c.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: emoe bench-pcie [--sizes B1,B2,...] [--iterations N] [--json]\n\
+NOTE: Measures pure-Rust host pageable vs mlock-pinned staging bandwidth.\n\
+      For full CUDA H2D DMA measurement on RTX 4090 Linux, run tools/calibrate_silicon.py."
+                );
+                return Err("__HELP__".into());
+            }
+            "--sizes" => {
+                let raw = c.next_value("--sizes")?;
+                sizes = parse_positive_usize_csv(&raw, "--sizes")?;
+            }
+            "--iterations" => iterations = c.parse_value("--iterations")?,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag for bench-pcie: {other}")),
+        }
+    }
+
+    if iterations == 0 {
+        return Err("--iterations must be >= 1".into());
+    }
+
+    let report = run_host_pcie_bench(&sizes, iterations)?;
+    if json_out {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_table());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emoe_sim::HardwareProfile;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_path(name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("emoe-cli-test-{}-{id}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn latency_histogram_percentiles_and_monotonicity() {
+        let empty = LatencyHistogram::from_nanos(&[]);
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.p99_us, 0.0);
+
+        let samples: Vec<u64> = (1..=100).map(|v| v * 1000).collect(); // 1..=100 us
+        let h = LatencyHistogram::from_nanos(&samples);
+        assert_eq!(h.samples, 100);
+        assert!((h.min_us - 1.0).abs() < 1e-6);
+        assert!((h.max_us - 100.0).abs() < 1e-6);
+        assert!((h.mean_us - 50.5).abs() < 1e-6);
+        assert!(h.min_us <= h.p50_us);
+        assert!(h.p50_us <= h.p95_us);
+        assert!(h.p95_us <= h.p99_us);
+        assert!(h.p99_us <= h.p999_us);
+        assert!(h.p999_us <= h.max_us);
+        assert!((h.p50_us - 50.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn throughput_units_distinguish_decimal_and_binary() {
+        let u = ThroughputUnits::from_bytes_and_secs(1024 * 1024, 1.0);
+        assert!((u.mib_s - 1.0).abs() < 1e-9);
+        assert!((u.mb_s - 1.048576).abs() < 1e-9);
+        assert!((u.gb_s - 0.001048576).abs() < 1e-9);
+        assert!((u.bytes_per_s - 1_048_576.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slot_count_has_no_16_clamp_and_csv_parser_validates() {
+        // Previously clamped to 16; now honors 64/128/256 directly.
+        assert_eq!(compute_slot_count(None, 64, 16384, 128), 64);
+        assert_eq!(compute_slot_count(None, 128, 16384, 256), 128);
+        assert_eq!(compute_slot_count(None, 256, 16384, 512), 256);
+        assert_eq!(compute_slot_count(Some(64), 32, 1024 * 1024, 64), 64);
+
+        assert_eq!(
+            parse_positive_usize_csv("16, 32,64,128,256", "--qd-sweep").expect("valid"),
+            vec![16, 32, 64, 128, 256]
+        );
+        assert!(parse_positive_usize_csv("", "--qd-sweep").is_err());
+        assert!(parse_positive_usize_csv("16,0,32", "--qd-sweep").is_err());
+        assert!(parse_positive_usize_csv("16,,32", "--qd-sweep").is_err());
+    }
+
+    #[test]
+    fn access_mode_parsing_and_selection() {
+        assert_eq!("seq".parse::<IoAccessMode>().unwrap(), IoAccessMode::Seq);
+        assert_eq!("rand".parse::<IoAccessMode>().unwrap(), IoAccessMode::Rand);
+        assert_eq!("zipf".parse::<IoAccessMode>().unwrap(), IoAccessMode::Zipf);
+        assert_eq!("4k".parse::<IoAccessMode>().unwrap(), IoAccessMode::Random4k);
+        assert!("bogus".parse::<IoAccessMode>().is_err());
+
+        let p = tmp_path("modes.emoe");
+        let cfg = SyntheticModelConfig {
+            num_layers: 4,
+            num_experts_per_layer: 4,
+            slab_bytes_override: Some(16 * 1024),
+            ..SyntheticModelConfig::default()
+        };
+        generate_synthetic_emoe(&p, &cfg).expect("gen");
+        let reader = EmoeReader::open(&p).expect("open");
+        let cdf = build_zipf_cdf(reader.slabs().len(), 1.25);
+        let mut rng = SplitMix64::new(7);
+        for step in 0..32 {
+            let op4k = select_read_op(
+                IoAccessMode::Random4k,
+                step,
+                reader.slabs(),
+                &mut rng,
+                &cdf,
+                false,
+            );
+            assert_eq!(op4k.read_len, PAGE_ALIGN);
+            assert_eq!(op4k.file_offset % PAGE_ALIGN as u64, 0);
+            assert!(op4k.crc.is_none());
+
+            let op_zipf = select_read_op(
+                IoAccessMode::Zipf,
+                step,
+                reader.slabs(),
+                &mut rng,
+                &cdf,
+                true,
+            );
+            assert_eq!(op_zipf.read_len, 16 * 1024);
+            assert!(op_zipf.crc.is_some());
+        }
+
+        // End-to-end bench-io run with qd-sweep and 4k mode on POSIX backend
+        let sweep = run_single_bench_io(&BenchIoOpts {
+            path: &p,
+            reader: &reader,
+            backend_kind: "posix-nocache",
+            mode: IoAccessMode::Random4k,
+            iterations: 24,
+            workers: 2,
+            queue_depth: 24,
+            staging_mb_explicit: None,
+            pin: false,
+            no_direct: true,
+            verify_crc: false,
+            seed: 42,
+        })
+        .expect("bench 4k");
+        assert_eq!(sweep.iterations, 24);
+        assert_eq!(sweep.bytes_read, 24 * PAGE_ALIGN as u64);
+        assert_eq!(sweep.staging_slots, 24); // proves .clamp(2, 16) is gone!
+        assert_eq!(sweep.latency.samples, 24);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn bench_pcie_and_sim_cli_flags_work() {
+        let rep = run_host_pcie_bench(&[64 * 1024, 256 * 1024], 4).expect("host pcie");
+        assert_eq!(rep.probe_kind, "host_staging_cpu_only");
+        assert!(!rep.entries.is_empty());
+        let j = rep.to_json();
+        assert!(j.contains("\"throughput_mb_s\":"));
+        assert!(j.contains("\"throughput_mib_s\":"));
+        assert!(j.contains("\"latency_us\":"));
+
+        // Exercise sim CLI with --hw-profile and --trace
+        let prof_path = tmp_path("cli-prof.json");
+        let trace_path = tmp_path("cli-trace.jsonl");
+        std::fs::write(&prof_path, HardwareProfile::default().to_json()).expect("write prof");
+        std::fs::write(
+            &trace_path,
+            concat!(
+                "{\"schema\":\"emoe-router-trace\",\"schema_version\":1,\"num_layers\":2,\"num_experts\":4,\"top_k\":2}\n",
+                "{\"token\":0,\"layer\":0,\"expert_ids\":[0,1]}\n",
+                "{\"token\":0,\"layer\":1,\"expert_ids\":[2,3]}\n",
+                "{\"token\":1,\"layer\":0,\"expert_ids\":[0,2]}\n",
+                "{\"token\":1,\"layer\":1,\"expert_ids\":[1,3]}\n"
+            ),
+        )
+        .expect("write trace");
+
+        let code = run_cli(
+            vec![
+                "emoe".into(),
+                "sim".into(),
+                "--hw-profile".into(),
+                prof_path.display().to_string(),
+                "--trace".into(),
+                trace_path.display().to_string(),
+                "--json".into(),
+            ],
+            None,
+        );
+        assert_eq!(code, 0);
+
+        // Conflicting --workload and --trace must fail cleanly
+        let bad_code = run_cli(
+            vec![
+                "emoe".into(),
+                "sim".into(),
+                "--workload".into(),
+                "zipf-markov".into(),
+                "--trace".into(),
+                trace_path.display().to_string(),
+            ],
+            None,
+        );
+        assert_eq!(bad_code, 1);
+
+        let _ = std::fs::remove_file(&prof_path);
+        let _ = std::fs::remove_file(&trace_path);
+    }
 }

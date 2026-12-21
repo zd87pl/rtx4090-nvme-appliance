@@ -96,7 +96,7 @@ pub fn generate_trace(
                         }
                     }
                 }
-                WorkloadKind::UniformAdversarial => {
+                WorkloadKind::UniformAdversarial | WorkloadKind::Trace => {
                     while active.len() < k {
                         let cand = (rng.next_u64() % u64::from(num_experts)) as u32;
                         if !active.contains(&cand) {

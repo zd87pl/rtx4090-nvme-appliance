@@ -4,11 +4,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::hw_profile::HardwareProfile;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadKind {
     ZipfMarkov,
     PhaseShift,
     UniformAdversarial,
+    Trace,
 }
 
 impl WorkloadKind {
@@ -17,6 +20,7 @@ impl WorkloadKind {
             Self::ZipfMarkov => "zipf-markov",
             Self::PhaseShift => "phase-shift",
             Self::UniformAdversarial => "uniform-adversarial",
+            Self::Trace => "trace",
         }
     }
 }
@@ -35,8 +39,9 @@ impl FromStr for WorkloadKind {
             "zipf-markov" | "zipf" | "markov" => Ok(Self::ZipfMarkov),
             "phase-shift" | "phase" => Ok(Self::PhaseShift),
             "uniform-adversarial" | "uniform" | "adversarial" => Ok(Self::UniformAdversarial),
+            "trace" | "router-trace" => Ok(Self::Trace),
             other => Err(format!(
-                "unknown workload '{other}' (expected zipf-markov, phase-shift, or uniform-adversarial)"
+                "unknown workload '{other}' (expected zipf-markov, phase-shift, uniform-adversarial, or trace)"
             )),
         }
     }
@@ -60,6 +65,16 @@ pub struct SimConfig {
     pub enable_prefetch: bool,
     pub enable_real_io: bool,
     pub seed: u64,
+    /// Optional path to a calibrated [`HardwareProfile`] JSON file (opt-in; `None` keeps exact default constants).
+    pub hw_profile_path: Option<PathBuf>,
+    /// Optional pre-loaded [`HardwareProfile`] (takes precedence over `hw_profile_path`).
+    pub hw_profile: Option<HardwareProfile>,
+    /// Optional path to a router-trace JSONL file for real MoE activation replay (opt-in).
+    pub trace_path: Option<PathBuf>,
+    /// Optional explicit `(max_layers, max_experts)` bounds when validating `trace_path` without `--model`.
+    pub trace_bounds: Option<(u32, u32)>,
+    /// Optional cap on replayed tokens when `trace_path` is used (`None` replays the full trace).
+    pub trace_limit_tokens: Option<usize>,
 }
 
 impl Default for SimConfig {
@@ -81,6 +96,11 @@ impl Default for SimConfig {
             enable_prefetch: true,
             enable_real_io: true,
             seed: 42,
+            hw_profile_path: None,
+            hw_profile: None,
+            trace_path: None,
+            trace_bounds: None,
+            trace_limit_tokens: None,
         }
     }
 }
