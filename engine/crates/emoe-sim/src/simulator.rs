@@ -1,9 +1,10 @@
 //! End-to-end simulation driver combining all engine crates + real `.emoe` I/O probes.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use emoe_cache::{CacheConfig, ExpertId, ExpertMeta, Tier, TieredCache};
+use emoe_cache::{CacheConfig, CachePolicyTuning, ExpertId, ExpertMeta, Tier, TieredCache};
 use emoe_format::{EmoeReader, QuantType};
 use emoe_io::{
     GpuTransferBackend, IoBackend, IoError, PosixPreadBackend, StagingRing, TransferStats,
@@ -332,16 +333,24 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     let vram_budget = ((total_model_bytes as f64) * cfg.vram_ratio.clamp(0.05, 0.95)) as u64;
     let ram_budget = ((total_model_bytes as f64) * cfg.ram_ratio.clamp(0.05, 0.95)) as u64;
 
-    let cache = TieredCache::new(CacheConfig {
-        vram_budget_bytes: vram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
-        ram_budget_bytes: ram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
-        pin_ratio: 0.40,
-        pin_min_hits: 3,
-        decay_interval: (u64::from(num_layers) * u64::from(top_k) * 8).max(64),
-        decay_factor: 0.5,
-        ram_protected_ratio: 0.50,
-        enable_zero_copy_ram_slots: true,
-    });
+    // Per-token decay scale (32 tokens) with pin/unpin hysteresis (pin at 3.0, unpin below 1.5)
+    // to eliminate thrashing while still adapting across phase shifts.
+    let cache = TieredCache::new_with_tuning(
+        CacheConfig {
+            vram_budget_bytes: vram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
+            ram_budget_bytes: ram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
+            pin_ratio: 0.40,
+            pin_min_hits: 3,
+            decay_interval: (u64::from(num_layers) * u64::from(top_k) * 32).max(256),
+            decay_factor: 0.5,
+            ram_protected_ratio: 0.50,
+            enable_zero_copy_ram_slots: true,
+        },
+        CachePolicyTuning {
+            unpin_threshold: Some(1.5),
+            ..CachePolicyTuning::default()
+        },
+    );
 
     for l in 0..num_layers {
         for e in 0..num_experts {
@@ -361,14 +370,17 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     if !seeded_priors.is_empty() {
         predictor.seed_priors(&seeded_priors);
     }
+    let lookahead_w = cfg.lookahead_window.clamp(1, emoe_prefetch::MAX_LOOKAHEAD_WINDOW);
     let mut prefetcher = LookaheadPrefetcher::new(
         predictor,
         PrefetchConfig {
-            min_confidence: 0.15,
+            min_confidence: 0.45,
             top_n_candidates: (top_k as usize).max(2),
             max_nvme_inflight: 8,
             max_h2d_inflight: 4,
             enable_h2d_prefetch: true,
+            lookahead_window: lookahead_w,
+            inflight_max_age_steps: 0,
         },
     );
 
@@ -449,8 +461,8 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     let mut sim_clock_us = 0.0f64;
     let mut ttft_ms = 0.0f64;
     let mut spec_trace = Vec::with_capacity(effective_tokens);
-    let mut pf_nvme_ready_by_layer = vec![0.0f64; num_layers as usize];
-    let mut pf_h2d_ready_by_layer = vec![0.0f64; num_layers as usize];
+    let mut inflight_nvme_done: HashMap<ExpertId, f64> = HashMap::new();
+    let mut inflight_h2d_done: HashMap<ExpertId, f64> = HashMap::new();
     let mut layer_stalls_us = Vec::with_capacity(effective_tokens * num_layers as usize);
     let mut max_token_layer_misses = 0u64;
     let mut sum_queue_pressure = 0.0f64;
@@ -467,26 +479,24 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         for (l, active) in layers.iter().enumerate() {
             let layer_u32 = l as u32;
             let layer_start_us = sim_clock_us;
-            let layer_pf_nvme_ready_us = pf_nvme_ready_by_layer.get(l).copied().unwrap_or(0.0);
-            let layer_pf_h2d_ready_us = pf_h2d_ready_by_layer.get(l).copied().unwrap_or(0.0);
-            if let Some(slot) = pf_nvme_ready_by_layer.get_mut(l) {
-                *slot = 0.0;
-            }
-            if let Some(slot) = pf_h2d_ready_by_layer.get_mut(l) {
-                *slot = 0.0;
-            }
 
             if cfg.enable_prefetch {
+                // Mark only those inflight prefetches targeting this layer whose actual
+                // serialized bus transfer completed on or before `layer_start_us`.
+                for (&id, &done_us) in &inflight_nvme_done {
+                    if id.layer == layer_u32 && done_us <= layer_start_us {
+                        prefetcher.mark_expert_ready(id);
+                    }
+                }
+                for (&id, &done_us) in &inflight_h2d_done {
+                    if id.layer == layer_u32 && done_us <= layer_start_us {
+                        prefetcher.mark_expert_ready(id);
+                    }
+                }
                 if l > 0 {
-                    let ready = layer_pf_nvme_ready_us <= layer_start_us
-                        && layer_pf_h2d_ready_us <= layer_start_us;
-                    prefetcher.mark_inflight_ready(ready);
                     prefetcher.observe_actual(layer_u32 - 1, &layers[l - 1], layer_u32, active);
                 } else if tok_idx > 0 && num_layers > 0 {
                     let last_l = (num_layers - 1) as usize;
-                    let ready = layer_pf_nvme_ready_us <= layer_start_us
-                        && layer_pf_h2d_ready_us <= layer_start_us;
-                    prefetcher.mark_inflight_ready(ready);
                     prefetcher.observe_actual(
                         last_l as u32,
                         &trace.tokens[tok_idx - 1][last_l],
@@ -506,13 +516,22 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                 let (expert_done_us, recorded_lat_us) = match tier_before {
                     Tier::Vram => {
                         tok_vram += 1;
-                        (layer_start_us, t_vram_us)
+                        // Wait only if THIS expert was H2D-prefetched and is still in flight.
+                        let ready_us = inflight_h2d_done
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(layer_start_us)
+                            .max(layer_start_us);
+                        (ready_us, t_vram_us + (ready_us - layer_start_us))
                     }
                     Tier::Ram => {
                         tok_ram += 1;
-                        // Prevent NVMe teleportation if a prefetched slab targeting this layer
-                        // has not yet completed its NVMe->RAM transfer.
-                        let h2d_earliest = layer_start_us.max(layer_pf_nvme_ready_us);
+                        // Wait only if THIS expert's NVMe->RAM prefetch is still in flight.
+                        let h2d_earliest = inflight_nvme_done
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(layer_start_us)
+                            .max(layer_start_us);
                         let tx = pcie_tx.schedule_transfer_at(
                             actual_slab_bytes as usize,
                             h2d_earliest,
@@ -542,49 +561,46 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                 guards.push(guard);
             }
 
+            inflight_nvme_done.retain(|id, _| id.layer != layer_u32);
+            inflight_h2d_done.retain(|id, _| id.layer != layer_u32);
+
             tok_max_layer_misses = tok_max_layer_misses.max(layer_nvme_misses);
             let layer_burst_tail_us = nvme_link.burst_tail_penalty_us(layer_nvme_misses);
             if layer_nvme_misses > 0 {
                 layer_io_done_us += layer_burst_tail_us;
             }
 
-            // Issue next-layer lookahead prefetch once the layer router decision is known
-            // (after dense attention/router), wrapping L_{last} -> L_0 across tokens.
-            let next_target = if l + 1 < layers.len() {
-                Some(layer_u32 + 1)
-            } else if tok_idx + 1 < effective_tokens {
-                Some(0)
-            } else {
-                None
-            };
-            if cfg.enable_prefetch {
-                if let Some(next_layer) = next_target {
-                    let before_pf = cache.stats();
-                    prefetcher.schedule_after_layer(&cache, layer_u32, next_layer, active);
-                    let after_pf = cache.stats();
-                    let delta_pf_nvme = after_pf
-                        .bytes_read_nvme_prefetch
-                        .saturating_sub(before_pf.bytes_read_nvme_prefetch);
-                    let delta_pf_h2d = after_pf
-                        .bytes_uploaded_h2d
-                        .saturating_sub(before_pf.bytes_uploaded_h2d);
-                    let pf_earliest_us = layer_start_us + t_dense_layer_us;
-                    if delta_pf_nvme > 0 {
-                        let (_s, nvme_end) =
-                            nvme_link.schedule_read(delta_pf_nvme, pf_earliest_us, false);
-                        if let Some(slot) = pf_nvme_ready_by_layer.get_mut(next_layer as usize) {
-                            *slot = (*slot).max(nvme_end);
-                        }
+            // Issue multi-layer lookahead prefetch (W=1..=3) once layer routing is known,
+            // wrapping across token boundaries without issuing past the final token.
+            if cfg.enable_prefetch && num_layers > 0 {
+                let remaining_layers =
+                    (effective_tokens.saturating_sub(tok_idx + 1) * num_layers as usize)
+                        + (num_layers as usize).saturating_sub(l + 1);
+                let target_count = lookahead_w.min(remaining_layers);
+                if target_count > 0 {
+                    let mut targets = Vec::with_capacity(target_count);
+                    for h in 1..=target_count {
+                        targets.push(((l + h) % num_layers as usize) as u32);
                     }
-                    if delta_pf_h2d > 0 {
+                    let batch = prefetcher.schedule_window_after_layer(
+                        &cache,
+                        layer_u32,
+                        &targets,
+                        active,
+                    );
+                    let pf_earliest_us = layer_start_us + t_dense_layer_us;
+                    for id in batch.issued_nvme {
+                        let (_s, nvme_end) =
+                            nvme_link.schedule_read(actual_slab_bytes, pf_earliest_us, false);
+                        inflight_nvme_done.insert(id, nvme_end);
+                    }
+                    for id in batch.issued_h2d {
                         let tx = pcie_tx.schedule_transfer_at(
-                            delta_pf_h2d as usize,
+                            actual_slab_bytes as usize,
                             pf_earliest_us,
                             1,
                         );
-                        if let Some(slot) = pf_h2d_ready_by_layer.get_mut(next_layer as usize) {
-                            *slot = (*slot).max(tx.end_us);
-                        }
+                        inflight_h2d_done.insert(id, tx.end_us);
                     }
                 }
             }
@@ -727,6 +743,7 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         max_layer_stall_us,
         mean_layer_stall_us,
         max_token_layer_misses,
+        lookahead_window: lookahead_w,
         cache: cache_stats,
         prefetch: pf_stats,
         speculative,

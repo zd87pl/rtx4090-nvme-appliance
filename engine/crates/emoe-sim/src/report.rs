@@ -81,6 +81,7 @@ pub struct SimReport {
     pub max_layer_stall_us: f64,
     pub mean_layer_stall_us: f64,
     pub max_token_layer_misses: u64,
+    pub lookahead_window: usize,
     pub cache: CacheStats,
     pub prefetch: PrefetchStats,
     pub speculative: ComparisonReport,
@@ -172,14 +173,15 @@ impl SimReport {
         ));
         s.push_str("\nLookahead Prefetcher:\n");
         s.push_str(&format!(
-            "  Issued:             NVMe {} | H2D {}\n",
-            self.prefetch.issued_nvme, self.prefetch.issued_h2d
+            "  Issued (W={}):       NVMe {} | H2D {}\n",
+            self.lookahead_window, self.prefetch.issued_nvme, self.prefetch.issued_h2d
         ));
         s.push_str(&format!(
-            "  Outcomes:           useful {} | late {} | wasted {} | accuracy {:.1}% | coverage {:.1}%\n",
+            "  Outcomes:           useful {} | late {} | wasted {} | expired {} | accuracy {:.1}% | coverage {:.1}%\n",
             self.prefetch.useful_hits,
             self.prefetch.late_hits,
             self.prefetch.wasted_prefetches,
+            self.prefetch.expired_inflight,
             self.prefetch.accuracy() * 100.0,
             self.prefetch.coverage() * 100.0
         ));
@@ -394,11 +396,13 @@ impl SimReport {
 
         j.key("prefetch");
         j.begin_obj();
+        j.kv_u64("lookahead_window", self.lookahead_window as u64);
         j.kv_u64("issued_nvme", self.prefetch.issued_nvme);
         j.kv_u64("issued_h2d", self.prefetch.issued_h2d);
         j.kv_u64("useful_hits", self.prefetch.useful_hits);
         j.kv_u64("late_hits", self.prefetch.late_hits);
         j.kv_u64("wasted_prefetches", self.prefetch.wasted_prefetches);
+        j.kv_u64("expired_inflight", self.prefetch.expired_inflight);
         j.kv_u64("skipped_resident", self.prefetch.skipped_resident);
         j.kv_u64("skipped_low_conf", self.prefetch.skipped_low_conf);
         j.kv_u64("skipped_queue_full", self.prefetch.skipped_queue_full);

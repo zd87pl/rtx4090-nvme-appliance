@@ -394,5 +394,21 @@ mod tests {
             rep.nvme_queue_pressure_mean,
             no_pf_long.nvme_queue_pressure_mean
         );
+
+        // 5. End-to-end lookahead window W=1, 2, 3 works cleanly and emits metadata.
+        for w in [1usize, 2, 3] {
+            let r = run_simulation(&SimConfig {
+                workload: WorkloadKind::ZipfMarkov,
+                tokens: 64,
+                lookahead_window: w,
+                ..SimConfig::default()
+            })
+            .expect("sim w");
+            assert_eq!(r.lookahead_window, w);
+            assert!(r
+                .to_json()
+                .contains(&format!("\"lookahead_window\":{w}")));
+            assert!(r.to_json().contains("\"expired_inflight\":"));
+        }
     }
 }

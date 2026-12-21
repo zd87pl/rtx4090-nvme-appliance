@@ -7,6 +7,7 @@ pub struct PrefetchStats {
     pub useful_hits: u64,
     pub late_hits: u64,
     pub wasted_prefetches: u64,
+    pub expired_inflight: u64,
     pub skipped_resident: u64,
     pub skipped_low_conf: u64,
     pub skipped_queue_full: u64,

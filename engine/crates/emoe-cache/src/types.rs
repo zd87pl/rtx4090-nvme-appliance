@@ -76,7 +76,8 @@ impl Default for CacheConfig {
             ram_budget_bytes: 96 * 1024 * 1024 * 1024,
             pin_ratio: 0.40,
             pin_min_hits: 3,
-            decay_interval: 256,
+            // Per-token scale default (32 tokens for a 32L top-4 MoE model).
+            decay_interval: 4096,
             decay_factor: 0.5,
             ram_protected_ratio: 0.50,
             enable_zero_copy_ram_slots: true,
