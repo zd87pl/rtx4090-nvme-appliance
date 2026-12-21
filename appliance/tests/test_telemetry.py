@@ -23,7 +23,12 @@ from telemetry.gpu_probe import (  # noqa: E402
     parse_nvidia_smi_csv,
     parse_nvidia_smi_dmon_pcie,
 )
-from telemetry.metrics import EngineMetrics, MetricsStore  # noqa: E402
+from telemetry.metrics import (  # noqa: E402
+    ALLOWED_INGEST_FIELDS,
+    EngineMetrics,
+    MetricsStore,
+    sim_json_to_ingest_payload,
+)
 from telemetry.server import MAX_INGEST_BYTES, create_server  # noqa: E402
 
 
@@ -115,33 +120,78 @@ def test_metrics_store_validation_and_prometheus() -> None:
             "vram_requests_total": 100,
             "worst_layer_miss_ratio": 0.27,
             "worst_layer_id": 19,
+            "max_layer_misses": 14,
+            "total_layer_count": 32,
+            "tail_stall_evictions_avoided": 6,
             "p99_layer_stall_us": 420.5,
             "kv_vram_hit_ratio": 0.65,
             "kv_ram_hit_ratio": 0.25,
             "kv_nvme_hit_ratio": 0.10,
+            "kv_vram_requests_total": 65,
+            "kv_ram_requests_total": 25,
+            "kv_nvme_requests_total": 10,
             "kv_pages_evicted_total": 42,
+            "kv_prefill_warmed_pages_total": 16,
+            "kv_prefill_warm_hits_total": 12,
+            "kv_worst_layer_miss_ratio": 0.40,
+            "kv_worst_layer_id": 7,
+            "kv_vram_used_bytes": 65536,
+            "kv_ram_used_bytes": 131072,
+            "kv_vram_budget_bytes": 262144,
+            "kv_ram_budget_bytes": 524288,
+            "kv_bytes_read_nvme_demand_total": 40960,
+            "kv_bytes_read_nvme_prefill_total": 65536,
+            "kv_sub_page_amplification_bytes_total": 0,
+            "moe_vram_budget_bytes": 1048576,
+            "moe_ram_budget_bytes": 2097152,
+            "nvme_bytes_read_total": 100000,
+            "nvme_bytes_read_demand_total": 60000,
+            "nvme_bytes_read_prefetch_total": 40000,
+            "nvme_prefetch_reads_total": 5,
+            "nvme_prefetch_byte_ratio": 0.40,
             "nvme_latency_p50_us": 110.0,
             "nvme_latency_p95_us": 260.0,
             "nvme_latency_p99_us": 510.0,
             "nvme_queue_depth": 48.0,
             "prefetch_accuracy_ratio": 0.72,
+            "prefetch_coverage_ratio": 0.35,
             "prefetch_hits_total": 310,
+            "prefetch_late_total": 18,
             "prefetch_wasted_total": 120,
             "speculative_avg_k": 2.4,
         }
     )
     assert "decode_tok_s" in updated
     assert "worst_layer_miss_ratio" in updated
+    assert "nvme_bytes_read_prefetch_total" in updated
+    # Every canonical fraction field uses *_ratio (no mixed *_rate ingest keys).
+    assert not [k for k in ALLOWED_INGEST_FIELDS if k.endswith("_rate")]
+
     prom = store.render_prometheus(MockGpuProbe().sample())
     assert 'emoe_active_model_info{model="qwen\\"test",backend="open-jet"} 1' in prom
     assert "emoe_decode_tokens_per_second 74.5" in prom
     assert 'emoe_cache_tier_hit_ratio{tier="vram"} 0.85' in prom
     assert 'emoe_cache_requests_total{tier="vram"} 100' in prom
+    assert 'emoe_nvme_bytes_read_total{kind="demand"} 60000' in prom
+    assert 'emoe_nvme_bytes_read_total{kind="prefetch"} 40000' in prom
+    assert "emoe_nvme_prefetch_reads_total 5" in prom
+    assert "emoe_nvme_prefetch_byte_ratio 0.4" in prom
     assert "emoe_worst_layer_miss_ratio 0.27" in prom
     assert "emoe_worst_layer_id 19" in prom
+    assert "emoe_max_layer_misses 14" in prom
+    assert "emoe_total_layer_count 32" in prom
+    assert "emoe_tail_stall_evictions_avoided_total 6" in prom
     assert 'emoe_kv_cache_tier_hit_ratio{tier="ram"} 0.25' in prom
+    assert 'emoe_kv_cache_requests_total{tier="nvme"} 10' in prom
+    assert "emoe_kv_prefill_warm_hits_total 12" in prom
+    assert "emoe_kv_worst_layer_miss_ratio 0.4" in prom
+    assert 'emoe_kv_bytes_read_nvme_total{kind="prefill"} 65536' in prom
+    assert 'emoe_pool_budget_bytes{pool="moe",tier="vram"} 1048576' in prom
+    assert 'emoe_pool_budget_bytes{pool="kv",tier="ram"} 524288' in prom
     assert 'emoe_nvme_read_latency_microseconds{quantile="0.99"} 510' in prom
     assert "emoe_prefetch_accuracy_ratio 0.72" in prom
+    assert "emoe_prefetch_coverage_ratio 0.35" in prom
+    assert "emoe_prefetch_late_total 18" in prom
     assert "emoe_nvme_queue_depth 48" in prom
     assert "emoe_speculative_avg_k 2.4" in prom
     assert "emoe_gpu_vram_total_bytes" in prom
@@ -151,14 +201,97 @@ def test_metrics_store_validation_and_prometheus() -> None:
         {"decode_tok_s": -1.0},
         {"decode_tok_s": True},
         {"vram_hit_ratio": 1.5},
+        {"vram_hit_rate": 0.5},
         {"worst_layer_miss_ratio": 1.1},
         {"kv_vram_hit_ratio": -0.1},
+        {"kv_worst_layer_miss_ratio": 1.2},
+        {"nvme_prefetch_byte_ratio": 1.01},
         {"prefetch_accuracy_ratio": 2.0},
+        {"prefetch_coverage_ratio": -0.01},
         {"vram_requests_total": 3.5},
         {"active_model": 123},
     ]:
         with pytest.raises(ValueError):
             store.update(bad_payload)
+
+
+def test_sim_json_to_ingest_payload_normalizes_rates_and_nested_counters() -> None:
+    sim_report = {
+        "backend": "emoe-sim",
+        "model": "synthetic-32L-64E",
+        "ttft_ms": 142.5,
+        "prefill_tok_s": 88.0,
+        "decode_tok_s": 22.0,
+        "nvme_bytes_per_s": 5_250_000_000.0,
+        "vram_hit_rate": 0.62,
+        "ram_hit_rate": 0.28,
+        "nvme_miss_rate": 0.10,
+        "cache": {
+            "vram_hits": 620,
+            "ram_hits": 280,
+            "nvme_misses": 100,
+            "bytes_read_nvme": 1000,
+            "bytes_read_nvme_demand": 750,
+            "bytes_read_nvme_prefetch": 250,
+            "nvme_prefetch_reads": 4,
+            "worst_layer_miss_rate": 0.35,
+            "worst_layer_id": 11,
+            "max_layer_misses": 9,
+            "total_layer_count": 32,
+            "tail_stall_evictions_avoided": 3,
+        },
+        "prefetch": {
+            "useful_hits": 40,
+            "late_hits": 5,
+            "wasted_prefetches": 15,
+            "accuracy": 0.727,
+            "coverage": 0.25,
+        },
+        "speculative": {
+            "speedup_vs_standard": 1.42,
+            "avg_k_adaptive": 2.1,
+        },
+        "kv": {
+            "vram_hits": 80,
+            "ram_hits": 15,
+            "nvme_misses": 5,
+            "vram_hit_rate": 0.80,
+            "ram_hit_rate": 0.15,
+            "nvme_miss_rate": 0.05,
+            "evictions_vram": 7,
+            "evictions_ram": 3,
+            "prefill_warmed_pages": 20,
+            "prefill_warm_hits": 18,
+            "worst_layer_miss_rate": 0.20,
+            "worst_layer_id": 2,
+            "vram_used_bytes": 40960,
+            "ram_used_bytes": 81920,
+            "bytes_read_nvme_demand": 20480,
+            "bytes_read_nvme_prefill": 81920,
+            "sub_page_amplification_bytes": 0,
+        },
+        "shared_pool": {
+            "moe_vram_bytes": 1_000_000,
+            "kv_vram_bytes": 200_000,
+            "moe_ram_bytes": 2_000_000,
+            "kv_ram_bytes": 500_000,
+        },
+    }
+    payload = sim_json_to_ingest_payload(sim_report)
+    store = MetricsStore()
+    updated = store.update(payload)
+    assert "kv_vram_hit_ratio" in updated
+    m = store.get_engine_metrics()
+    assert m.ttft_s == pytest.approx(0.1425)
+    assert m.nvme_read_bytes_per_s == pytest.approx(5_250_000_000.0)
+    assert m.vram_hit_ratio == pytest.approx(0.62)
+    assert m.worst_layer_miss_ratio == pytest.approx(0.35)
+    assert m.nvme_prefetch_byte_ratio == pytest.approx(0.25)
+    assert m.kv_pages_evicted_total == 10
+    assert m.kv_vram_budget_bytes == 200_000
+    assert m.moe_vram_budget_bytes == 1_000_000
+    assert m.prefetch_accuracy_ratio == pytest.approx(0.727)
+    assert m.prefetch_late_total == 5
 
 
 def test_http_server_endpoints_and_ingest_limits() -> None:

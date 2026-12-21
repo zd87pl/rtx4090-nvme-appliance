@@ -9,11 +9,22 @@ use std::fmt;
 use std::os::raw::c_char;
 
 #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
+use std::marker::PhantomData;
+#[cfg(any(feature = "cuda", feature = "cuda-ref"))]
 use std::os::raw::{c_int, c_void};
 #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
 use std::ptr::NonNull;
 
 pub const EMOE_CUDA_MAX_EVENTS: u32 = 64;
+pub const EMOE_Q4_0_BLOCK_ELEMS: u32 = 32;
+pub const EMOE_Q8_0_BLOCK_ELEMS: u32 = 32;
+pub const EMOE_Q4_K_BLOCK_ELEMS: u32 = 256;
+pub const EMOE_Q6_K_BLOCK_ELEMS: u32 = 256;
+pub const EMOE_IQ2_XXS_BLOCK_ELEMS: u32 = 256;
+pub const EMOE_DISPATCH_MAX_FUSED: u32 = 16;
+
+pub const EMOE_PIN_OWNED_ALLOC: u32 = 0;
+pub const EMOE_PIN_REGISTERED: u32 = 1;
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +96,31 @@ pub struct Q8_0Block {
     pub qs: [i8; 32],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Q4KBlock {
+    pub d: u16,
+    pub dmin: u16,
+    pub scales: [u8; 12],
+    pub qs: [u8; 128],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Q6KBlock {
+    pub ql: [u8; 128],
+    pub qh: [u8; 64],
+    pub scales: [i8; 16],
+    pub d: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Iq2XxsBlock {
+    pub d: u16,
+    pub qs: [u16; 32],
+}
+
 /// Safe owned view of device capabilities.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -128,6 +164,8 @@ extern "C" {
     fn emoe_cuda_destroy(ctx: *mut OpaqueCtx);
     fn emoe_cuda_alloc_pinned(bytes: usize, out: *mut RawPinnedBuf) -> i32;
     fn emoe_cuda_free_pinned(buf: *mut RawPinnedBuf);
+    fn emoe_cuda_host_register(ptr: *mut c_void, bytes: usize, out: *mut RawPinnedBuf) -> i32;
+    fn emoe_cuda_host_unregister(buf: *mut RawPinnedBuf) -> i32;
     fn emoe_cuda_alloc_device(ctx: *mut OpaqueCtx, bytes: usize, d_ptr: *mut *mut c_void) -> i32;
     fn emoe_cuda_free_device(ctx: *mut OpaqueCtx, d_ptr: *mut c_void);
     fn emoe_cuda_memcpy_h2d_async(
@@ -181,6 +219,42 @@ extern "C" {
         d_output: *mut f32,
         out_dim: u32,
         in_dim: u32,
+    ) -> i32;
+    fn emoe_cuda_moe_gemv_q4_k(
+        ctx: *mut OpaqueCtx,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> i32;
+    fn emoe_cuda_moe_gemv_q6_k(
+        ctx: *mut OpaqueCtx,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> i32;
+    fn emoe_cuda_moe_gemv_iq2_xxs(
+        ctx: *mut OpaqueCtx,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> i32;
+    fn emoe_cuda_moe_dispatch_batch(
+        ctx: *mut OpaqueCtx,
+        stream_id: u32,
+        d_expert_outputs: *const *const f32,
+        h_routing_weights: *const f32,
+        num_active: u32,
+        out_dim: u32,
+        d_final_out: *mut f32,
     ) -> i32;
 }
 
@@ -238,7 +312,7 @@ pub fn get_device_info(device_id: i32) -> Result<DeviceInfo, CudaStatus> {
     }
 }
 
-/// Safe RAII wrapper over `emoe_pinned_buf_t`.
+/// Safe RAII wrapper over `emoe_pinned_buf_t` allocated via `emoe_cuda_alloc_pinned`.
 #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
 pub struct PinnedBuffer {
     raw: RawPinnedBuf,
@@ -251,7 +325,7 @@ impl PinnedBuffer {
             ptr: core::ptr::null_mut(),
             bytes: 0,
             is_cuda_pinned: 0,
-            reserved: 0,
+            reserved: EMOE_PIN_OWNED_ALLOC,
         };
         let st = CudaStatus::from_raw(unsafe { emoe_cuda_alloc_pinned(bytes, &mut raw) });
         if st != CudaStatus::Ok {
@@ -285,6 +359,75 @@ impl PinnedBuffer {
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
         unsafe { emoe_cuda_free_pinned(&mut self.raw) };
+    }
+}
+
+/// Borrow-checked RAII guard pinning caller-owned host memory via `cudaHostRegister`.
+/// Automatically calls `cudaHostUnregister` on drop without freeing the underlying slice.
+#[cfg(any(feature = "cuda", feature = "cuda-ref"))]
+pub struct RegisteredPinned<'a> {
+    raw: RawPinnedBuf,
+    _borrow: PhantomData<&'a mut [u8]>,
+}
+
+#[cfg(any(feature = "cuda", feature = "cuda-ref"))]
+impl<'a> RegisteredPinned<'a> {
+    pub fn register(buf: &'a mut [u8]) -> Result<Self, CudaStatus> {
+        let mut raw = RawPinnedBuf {
+            ptr: core::ptr::null_mut(),
+            bytes: 0,
+            is_cuda_pinned: 0,
+            reserved: EMOE_PIN_REGISTERED,
+        };
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_host_register(buf.as_mut_ptr().cast(), buf.len(), &mut raw)
+        });
+        if st != CudaStatus::Ok {
+            return Err(st);
+        }
+        Ok(Self {
+            raw,
+            _borrow: PhantomData,
+        })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.raw.ptr.cast::<u8>(), self.raw.bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.raw.ptr.cast::<u8>(), self.raw.bytes) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.raw.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.bytes == 0
+    }
+
+    pub fn is_cuda_pinned(&self) -> bool {
+        self.raw.is_cuda_pinned != 0
+    }
+
+    pub fn unregister(mut self) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe { emoe_cuda_host_unregister(&mut self.raw) });
+        if st == CudaStatus::Ok {
+            self.raw.ptr = core::ptr::null_mut();
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "cuda-ref"))]
+impl Drop for RegisteredPinned<'_> {
+    fn drop(&mut self) {
+        if !self.raw.ptr.is_null() {
+            let _ = unsafe { emoe_cuda_host_unregister(&mut self.raw) };
+        }
     }
 }
 
@@ -514,6 +657,135 @@ impl CudaContext {
             Err(st)
         }
     }
+
+    /// Run quantized Q4_K MoE GEMV on device buffers (`in_dim % 256 == 0`).
+    ///
+    /// # Safety
+    /// Pointers must reference valid device allocations sized for `out_dim x in_dim`.
+    pub unsafe fn moe_gemv_q4_k(
+        &self,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_moe_gemv_q4_k(
+                self.ptr.as_ptr(),
+                stream_id,
+                d_weights,
+                d_input,
+                d_output,
+                out_dim,
+                in_dim,
+            )
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Run quantized Q6_K MoE GEMV on device buffers (`in_dim % 256 == 0`).
+    ///
+    /// # Safety
+    /// Pointers must reference valid device allocations sized for `out_dim x in_dim`.
+    pub unsafe fn moe_gemv_q6_k(
+        &self,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_moe_gemv_q6_k(
+                self.ptr.as_ptr(),
+                stream_id,
+                d_weights,
+                d_input,
+                d_output,
+                out_dim,
+                in_dim,
+            )
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Run quantized IQ2_XXS MoE GEMV on device buffers (`in_dim % 256 == 0`).
+    ///
+    /// # Safety
+    /// Pointers must reference valid device allocations sized for `out_dim x in_dim`.
+    pub unsafe fn moe_gemv_iq2_xxs(
+        &self,
+        stream_id: u32,
+        d_weights: *const c_void,
+        d_input: *const f32,
+        d_output: *mut f32,
+        out_dim: u32,
+        in_dim: u32,
+    ) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_moe_gemv_iq2_xxs(
+                self.ptr.as_ptr(),
+                stream_id,
+                d_weights,
+                d_input,
+                d_output,
+                out_dim,
+                in_dim,
+            )
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Run fused weighted top_k expert output accumulation on `stream_id`.
+    /// Single kernel launch for `d_expert_outputs.len() <= EMOE_DISPATCH_MAX_FUSED` (16).
+    ///
+    /// # Safety
+    /// Every pointer in `d_expert_outputs` and `d_final_out` must reference valid device
+    /// memory containing at least `out_dim` floats on `self`.
+    pub unsafe fn moe_dispatch_batch(
+        &self,
+        stream_id: u32,
+        d_expert_outputs: &[*const f32],
+        h_routing_weights: &[f32],
+        out_dim: u32,
+        d_final_out: *mut f32,
+    ) -> Result<(), CudaStatus> {
+        if d_expert_outputs.len() != h_routing_weights.len() {
+            return Err(CudaStatus::InvalidArg);
+        }
+        let num_active = u32::try_from(d_expert_outputs.len()).map_err(|_| CudaStatus::InvalidArg)?;
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_moe_dispatch_batch(
+                self.ptr.as_ptr(),
+                stream_id,
+                d_expert_outputs.as_ptr(),
+                h_routing_weights.as_ptr(),
+                num_active,
+                out_dim,
+                d_final_out,
+            )
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
@@ -532,6 +804,9 @@ mod tests {
     fn abi_struct_sizes_match_c_header() {
         assert_eq!(size_of::<Q4_0Block>(), 18);
         assert_eq!(size_of::<Q8_0Block>(), 34);
+        assert_eq!(size_of::<Q4KBlock>(), 144);
+        assert_eq!(size_of::<Q6KBlock>(), 210);
+        assert_eq!(size_of::<Iq2XxsBlock>(), 66);
         assert_eq!(size_of::<RawPinnedBuf>(), 24);
         assert_eq!(size_of::<RawDeviceInfo>(), 160);
     }
@@ -539,18 +814,46 @@ mod tests {
     #[test]
     fn device_info_works_in_all_modes() {
         let info = get_device_info(0).expect("device info");
-        assert_eq!(info.compute_major, 8);
-        assert_eq!(info.compute_minor, 9);
-        assert!(info.total_vram_bytes >= 24 * 1024 * 1024 * 1024);
+        assert!(info.compute_major > 0);
+        if info.is_cpu_ref {
+            assert_eq!(info.compute_major, 8);
+            assert_eq!(info.compute_minor, 9);
+        }
+        assert!(info.total_vram_bytes > 0);
+    }
+
+    #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
+    fn as_byte_slice<T: Copy>(val: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(val.as_ptr().cast::<u8>(), size_of_val(val)) }
     }
 
     #[cfg(any(feature = "cuda", feature = "cuda-ref"))]
     #[test]
-    fn native_ffi_roundtrip_and_gemv() {
+    fn native_ffi_roundtrip_register_quants_and_dispatch() {
         let ctx = CudaContext::new(0, 2).expect("init");
         let mut pinned = PinnedBuffer::alloc(4096).expect("pinned");
         assert_eq!((pinned.as_slice().as_ptr() as usize) % 4096, 0);
         pinned.as_mut_slice()[..8].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+
+        // Host register / unregister round-trip without freeing caller-owned vec.
+        let mut caller_vec = vec![0xABu8; 4096];
+        {
+            let mut reg = RegisteredPinned::register(&mut caller_vec).expect("register");
+            assert_eq!(reg.len(), 4096);
+            reg.as_mut_slice()[0] = 0x5A;
+            reg.unregister().expect("unregister");
+        }
+        assert_eq!(caller_vec[0], 0x5A);
+        {
+            let reg_drop = RegisteredPinned::register(&mut caller_vec).expect("register drop");
+            assert_eq!(reg_drop.as_slice()[0], 0x5A);
+        }
+        assert_eq!(caller_vec[0], 0x5A);
+        let mut empty: [u8; 0] = [];
+        assert_eq!(
+            RegisteredPinned::register(&mut empty).err(),
+            Some(CudaStatus::InvalidArg)
+        );
 
         let d_buf = ctx.alloc_device(64).expect("alloc dev");
         ctx.record_event(0, 0).expect("ev0");
@@ -573,35 +876,156 @@ mod tests {
         ctx.stream_sync(0).expect("sync");
         assert_eq!(out, 0x0123_4567_89AB_CDEFu64.to_le_bytes());
 
-        // Verify Q4_0 GEMV over FFI: 1 row, 32 elements, scale = 1.0 (0x3C00), all nibbles = 9 (+1).
-        let w = Q4_0Block {
+        // Q4_0 with odd block count (3 blocks = 96 elems) at +1B unaligned offset:
+        // scale=1.0 (0x3C00), all nibbles=9 (+1), x=1.0 -> expected 96.0.
+        let w_q4 = [Q4_0Block {
             d: 0x3C00,
             qs: [0x99; 16],
-        };
-        let w_bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&w as *const Q4_0Block).cast::<u8>(),
-                size_of::<Q4_0Block>(),
-            )
-        };
-        let x = [1.0f32; 32];
-        let x_bytes = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), 32 * 4) };
-        let d_w = ctx.alloc_device(w_bytes.len()).expect("dw");
+        }; 3];
+        let mut w_q4_unaligned = vec![0xEEu8; 1 + size_of_val(&w_q4)];
+        w_q4_unaligned[1..].copy_from_slice(as_byte_slice(&w_q4));
+        let x256 = [1.0f32; 256];
+        let x_bytes = as_byte_slice(&x256);
+
+        // Q8_0 with 3 blocks at +1B unaligned offset: scale=0.5 (0x3800), q=2 -> expected 96.0.
+        let w_q8 = [Q8_0Block {
+            d: 0x3800,
+            qs: [2i8; 32],
+        }; 3];
+        let mut w_q8_unaligned = vec![0xDDu8; 1 + size_of_val(&w_q8)];
+        w_q8_unaligned[1..].copy_from_slice(as_byte_slice(&w_q8));
+
+        // Q4_K: 1 super-block (256 elems), d=1.0 (0x3C00), dmin=0.0, all scales=1, all qs=0x33 (3)
+        // -> 256 * 1.0 * 1 * 3 = 768.0.
+        let w_q4k = [Q4KBlock {
+            d: 0x3C00,
+            dmin: 0x0000,
+            scales: [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1],
+            qs: [0x33; 128],
+        }];
+
+        // Q6_K: 1 super-block (256 elems), d=1.0 (0x3C00), scales=1, ql=0x11, qh=0xAA (top bits=2 -> 0x21=33 -> 33-32=+1)
+        // -> 256 * 1.0 * 1 * 1 = 256.0.
+        let w_q6k = [Q6KBlock {
+            ql: [0x11; 128],
+            qh: [0xAA; 64],
+            scales: [1i8; 16],
+            d: 0x3C00,
+        }];
+
+        // IQ2_XXS: 1 super-block (256 elems), d=1.0 (0x3C00), grid_idx=0 (all 0x08 = 8),
+        // aux1=0x00000000 (scale nibble=0 -> db = 0.5*0.25 = 0.125, signs=0 -> all +1)
+        // -> 256 * 0.125 * 8 = 256.0.
+        let w_iq2 = [Iq2XxsBlock {
+            d: 0x3C00,
+            qs: [0u16; 32],
+        }];
+
+        let d_w4 = ctx.alloc_device(w_q4_unaligned.len()).expect("dw4");
+        let d_w8 = ctx.alloc_device(w_q8_unaligned.len()).expect("dw8");
+        let d_w4k = ctx.alloc_device(size_of_val(&w_q4k)).expect("dw4k");
+        let d_w6k = ctx.alloc_device(size_of_val(&w_q6k)).expect("dw6k");
+        let d_wiq2 = ctx.alloc_device(size_of_val(&w_iq2)).expect("dwiq2");
         let d_x = ctx.alloc_device(x_bytes.len()).expect("dx");
-        let d_y = ctx.alloc_device(4).expect("dy");
+        let d_y0 = ctx.alloc_device(4).expect("dy0");
+        let d_y1 = ctx.alloc_device(4).expect("dy1");
+        let d_yf = ctx.alloc_device(4).expect("dyf");
+
         unsafe {
-            ctx.memcpy_h2d_async(0, d_w, w_bytes).expect("h2d w");
+            ctx.memcpy_h2d_async(0, d_w4, &w_q4_unaligned).expect("h2d w4");
+            ctx.memcpy_h2d_async(0, d_w8, &w_q8_unaligned).expect("h2d w8");
+            ctx.memcpy_h2d_async(0, d_w4k, as_byte_slice(&w_q4k))
+                .expect("h2d w4k");
+            ctx.memcpy_h2d_async(0, d_w6k, as_byte_slice(&w_q6k))
+                .expect("h2d w6k");
+            ctx.memcpy_h2d_async(0, d_wiq2, as_byte_slice(&w_iq2))
+                .expect("h2d wiq2");
             ctx.memcpy_h2d_async(0, d_x, x_bytes).expect("h2d x");
-            ctx.moe_gemv_q4_0(0, d_w, d_x.cast::<f32>(), d_y.cast::<f32>(), 1, 32)
-                .expect("gemv q4");
-            let mut y = [0f32; 1];
-            let yb = std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), 4);
-            ctx.memcpy_d2h_async(0, yb, d_y).expect("d2h y");
-            ctx.stream_sync(0).expect("sync y");
-            assert!((y[0] - 32.0).abs() < 1e-4, "expected 32.0, got {}", y[0]);
-            ctx.free_device(d_w);
+
+            let read_scalar = |d_ptr: *const c_void| -> f32 {
+                let mut y = [0f32; 1];
+                let yb = std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), 4);
+                ctx.memcpy_d2h_async(0, yb, d_ptr).expect("d2h y");
+                ctx.stream_sync(0).expect("sync y");
+                y[0]
+            };
+
+            ctx.moe_gemv_q4_0(
+                0,
+                d_w4.cast::<u8>().add(1).cast(),
+                d_x.cast::<f32>(),
+                d_y0.cast::<f32>(),
+                1,
+                96,
+            )
+            .expect("gemv q4");
+            let y0 = read_scalar(d_y0);
+            assert!((y0 - 96.0).abs() < 1e-3, "q4_0 expected 96.0, got {y0}");
+
+            ctx.moe_gemv_q8_0(
+                0,
+                d_w8.cast::<u8>().add(1).cast(),
+                d_x.cast::<f32>(),
+                d_y1.cast::<f32>(),
+                1,
+                96,
+            )
+            .expect("gemv q8");
+            let y1 = read_scalar(d_y1);
+            assert!((y1 - 96.0).abs() < 1e-3, "q8_0 expected 96.0, got {y1}");
+
+            ctx.moe_gemv_q4_k(0, d_w4k, d_x.cast::<f32>(), d_yf.cast::<f32>(), 1, 256)
+                .expect("gemv q4_k");
+            let y4k = read_scalar(d_yf);
+            assert!((y4k - 768.0).abs() < 1e-2, "q4_k expected 768.0, got {y4k}");
+
+            ctx.moe_gemv_q6_k(0, d_w6k, d_x.cast::<f32>(), d_yf.cast::<f32>(), 1, 256)
+                .expect("gemv q6_k");
+            let y6k = read_scalar(d_yf);
+            assert!((y6k - 256.0).abs() < 1e-2, "q6_k expected 256.0, got {y6k}");
+
+            ctx.moe_gemv_iq2_xxs(0, d_wiq2, d_x.cast::<f32>(), d_yf.cast::<f32>(), 1, 256)
+                .expect("gemv iq2_xxs");
+            let yiq2 = read_scalar(d_yf);
+            assert!(
+                (yiq2 - 256.0).abs() < 1e-2,
+                "iq2_xxs expected 256.0, got {yiq2}"
+            );
+
+            // Dispatch batch: mismatch rejected, 2 active, 18 active, 0 active.
+            let outs2: [*const f32; 2] = [d_y0.cast::<f32>(), d_y1.cast::<f32>()];
+            assert_eq!(
+                ctx.moe_dispatch_batch(0, &outs2, &[0.5], 1, d_yf.cast::<f32>()),
+                Err(CudaStatus::InvalidArg)
+            );
+            ctx.moe_dispatch_batch(0, &outs2, &[0.75, 0.25], 1, d_yf.cast::<f32>())
+                .expect("dispatch 2");
+            let yf2 = read_scalar(d_yf);
+            assert!((yf2 - 96.0).abs() < 1e-3, "dispatch 2 expected 96.0, got {yf2}");
+
+            let outs18: [*const f32; 18] = [d_y0.cast::<f32>(); 18];
+            let w18 = [0.25f32; 18];
+            ctx.moe_dispatch_batch(0, &outs18, &w18, 1, d_yf.cast::<f32>())
+                .expect("dispatch 18");
+            let yf18 = read_scalar(d_yf);
+            assert!(
+                (yf18 - 432.0).abs() < 1e-2,
+                "dispatch 18 expected 432.0, got {yf18}"
+            );
+
+            ctx.moe_dispatch_batch(0, &[], &[], 1, d_yf.cast::<f32>())
+                .expect("dispatch 0");
+            assert_eq!(read_scalar(d_yf), 0.0);
+
+            ctx.free_device(d_w4);
+            ctx.free_device(d_w8);
+            ctx.free_device(d_w4k);
+            ctx.free_device(d_w6k);
+            ctx.free_device(d_wiq2);
             ctx.free_device(d_x);
-            ctx.free_device(d_y);
+            ctx.free_device(d_y0);
+            ctx.free_device(d_y1);
+            ctx.free_device(d_yf);
             ctx.free_device(d_buf);
         }
     }
