@@ -11,7 +11,9 @@ pub mod workload;
 pub use config::{SimConfig, WorkloadKind};
 pub use hw_profile::{CalibrationMetadata, HardwareProfile, HARDWARE_PROFILE_SCHEMA_VERSION};
 pub use report::{IoMeasurement, SimReport};
-pub use simulator::run_simulation;
+pub use simulator::{
+    run_simulation, SerializedGpuTransfer, PCIE_GEN3_X16_CEILING_GBPS, PCIE_GEN4_X16_CEILING_GBPS,
+};
 pub use trace::{load_router_trace, parse_router_trace_jsonl, LoadedTrace, TraceMetadata};
 
 #[cfg(test)]
@@ -56,8 +58,17 @@ mod tests {
         assert!(zipf.hw_profile_name.is_none());
         assert!(zipf.trace_path.is_none());
         let j = zipf.to_json();
-        assert!(j.contains("\"schema_version\":1"));
+        assert!(j.contains("\"schema_version\":2"));
         assert!(j.contains("\"decode_tok_s\":"));
+        assert!(j.contains("\"nvme_bytes_per_s\":"));
+        assert!(j.contains("\"nvme_throughput_mb_s_decimal\":"));
+        assert!(j.contains("\"nvme_throughput_mib_s\":"));
+        assert!(j.contains("\"layer_hits\":["));
+        assert!(j.contains("\"layer_misses\":["));
+        assert!(j.contains("\"layer_miss_rates\":["));
+        assert!(j.contains("\"bytes_read_nvme_demand\":"));
+        assert!(j.contains("\"bytes_read_nvme_prefetch\":"));
+        assert!(j.contains("\"worst_layer_miss_rate\":"));
         assert!(!j.contains("\"hw_profile\":"));
         assert!(!j.contains("\"trace_path\":"));
 
@@ -304,5 +315,84 @@ mod tests {
         );
         assert!(json::parse_json("{\"a\":1").is_err());
         assert!(json::parse_json("{\"a\":1} trailing").is_err());
+    }
+
+    #[test]
+    fn physics_reset_enforces_pcie_ceiling_serialization_and_exact_units() {
+        // 1. SerializedGpuTransfer strictly serializes across streams and caps bandwidth.
+        let tx = SerializedGpuTransfer::new(500.0, 4.0, PCIE_GEN4_X16_CEILING_GBPS);
+        assert_eq!(tx.pcie_gbps(), PCIE_GEN4_X16_CEILING_GBPS);
+        let s0 = tx.schedule_transfer_at(8 * 1024 * 1024, 0.0, 0);
+        let s1 = tx.schedule_transfer_at(8 * 1024 * 1024, 0.0, 1);
+        assert!(
+            s1.start_us >= s0.end_us,
+            "second stream H2D must serialize behind first: s0.end={} s1.start={}",
+            s0.end_us,
+            s1.start_us
+        );
+        assert_eq!(tx.total_bytes_transferred(), 16 * 1024 * 1024);
+
+        // 2. End-to-end simulation enforces hard PCIe Gen4 and NVMe ceilings + unit exactness.
+        let rep = run_simulation(&SimConfig {
+            workload: WorkloadKind::UniformAdversarial,
+            tokens: 64,
+            pcie_bw_gbps: 500.0, // must be clamped to Gen4 ceiling
+            nvme_bw_gbps: 7.0,
+            enable_prefetch: true,
+            ..SimConfig::default()
+        })
+        .expect("sim");
+        assert_eq!(rep.pcie_bw_gbps, PCIE_GEN4_X16_CEILING_GBPS);
+        assert!(rep.nvme_bytes_per_s <= 7.0 * 1e9 + 1.0);
+        assert!(rep.pcie_h2d_bytes_per_s <= PCIE_GEN4_X16_CEILING_GBPS * 1e9 + 1.0);
+        assert!((rep.nvme_throughput_mb_s_decimal - rep.nvme_bytes_per_s / 1_000_000.0).abs() < 1e-6);
+        assert!((rep.nvme_throughput_mb_s - rep.nvme_throughput_mb_s_decimal).abs() < 1e-6);
+        assert!(
+            (rep.nvme_throughput_mib_s - rep.nvme_bytes_per_s / (1024.0 * 1024.0)).abs() < 1e-6
+        );
+        assert_eq!(
+            rep.cache.bytes_read_nvme,
+            rep.cache.bytes_read_nvme_demand + rep.cache.bytes_read_nvme_prefetch
+        );
+        assert_eq!(rep.cache.layer_hits.len(), rep.num_layers as usize);
+        assert_eq!(rep.cache.layer_misses.len(), rep.num_layers as usize);
+
+        // 3. Removing bogus 15% prefetch discount: on token 0, enabling prefetch must NOT
+        // give a free 15% discount to cold unprefetched UniformAdversarial misses.
+        let no_pf = run_simulation(&SimConfig {
+            workload: WorkloadKind::UniformAdversarial,
+            tokens: 1,
+            enable_prefetch: false,
+            ..SimConfig::default()
+        })
+        .expect("no_pf");
+        let with_pf = run_simulation(&SimConfig {
+            workload: WorkloadKind::UniformAdversarial,
+            tokens: 1,
+            enable_prefetch: true,
+            ..SimConfig::default()
+        })
+        .expect("with_pf");
+        assert!(
+            with_pf.ttft_ms >= no_pf.ttft_ms - 1e-6,
+            "cold token-0 prefetch without priors must not magically cut TTFT: with_pf={} no_pf={}",
+            with_pf.ttft_ms,
+            no_pf.ttft_ms
+        );
+
+        // 4. Prefetch reads contribute to nvme_queue_pressure (with_pf >= no_pf).
+        let no_pf_long = run_simulation(&SimConfig {
+            workload: WorkloadKind::UniformAdversarial,
+            tokens: 64,
+            enable_prefetch: false,
+            ..SimConfig::default()
+        })
+        .expect("no_pf_long");
+        assert!(
+            rep.nvme_queue_pressure_mean >= no_pf_long.nvme_queue_pressure_mean,
+            "prefetch reads must raise NVMe queue pressure: pf={} no_pf={}",
+            rep.nvme_queue_pressure_mean,
+            no_pf_long.nvme_queue_pressure_mean
+        );
     }
 }

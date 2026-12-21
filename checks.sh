@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 # 1. Protected file guard (check working tree diff against HEAD)
-PROTECTED_REGEX='^(program\.md|checks\.sh|tools/|engine/crates/emoe-sim/|engine/crates/emoe-cli/|appliance/)'
+PROTECTED_REGEX='^(program\.md|checks\.sh|tools/|engine/crates/emoe-sim/|engine/crates/emoe-cli/|engine/cuda/|engine/crates/emoe-cuda-ffi/|appliance/)'
 CHANGED="$(git diff --name-only HEAD; git ls-files --others --exclude-standard)"
 if echo "$CHANGED" | grep -E "$PROTECTED_REGEX" >/dev/null 2>&1; then
   echo "ERROR: protected_file_touched:"

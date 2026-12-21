@@ -134,6 +134,16 @@ impl JsonWriter {
         self.mark_written();
     }
 
+    pub fn push_f64(&mut self, v: f64) {
+        self.comma_if_needed();
+        if v.is_finite() {
+            self.buf.push_str(&format!("{v:.6}"));
+        } else {
+            self.buf.push_str("0.0");
+        }
+        self.mark_written();
+    }
+
     pub fn finish(self) -> String {
         self.buf
     }
