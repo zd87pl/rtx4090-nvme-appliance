@@ -7,3 +7,4 @@ commit	attempt_id	status	metric	summary
 953e669	a5	discard	25.3537	Added prefetch-aware RAM SLRU admission and eviction (`prefetched` tracking, warm/pinned VRAM spill promotion to Protected, demand-history gating on prefetch-dr
 ac28484	a6	discard	25.2280	Added a 128-sample rolling accuracy circuit breaker (64-sample warmup, <18% threshold, 1-in-64 probe interval) in LookaheadPrefetcher to suppress wasted NVMe/H2
 b7f2d33	a7	keep	25.6276	Added decayed frequency tracking to Tier 1 RAM with 4-way LRU-tail lowest-frequency victim selection, warm-vs-cold admission protection, and protected-segment d
+017c445	v2-baseline	baseline	21.6000	Post-reset emoe-sim v2 baseline (no 15% discount, serialized PCIe Gen4 H2D + NVMe, prefetch queue pressure, max(compute,io)+tail stall, byte-exact MB/s)
