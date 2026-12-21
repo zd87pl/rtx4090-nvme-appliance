@@ -5,6 +5,43 @@ use crate::FormatError;
 pub const SLAB_ENTRY_BYTES: usize = 48;
 pub const TRANSITION_PRIOR_BYTES: usize = 16;
 
+/// `SlabEntry.tensor_flags` bit: gate projection present in slab payload.
+pub const SLAB_FLAG_GATE: u32 = 1 << 0;
+/// `SlabEntry.tensor_flags` bit: up projection present in slab payload.
+pub const SLAB_FLAG_UP: u32 = 1 << 1;
+/// `SlabEntry.tensor_flags` bit: down projection present in slab payload.
+pub const SLAB_FLAG_DOWN: u32 = 1 << 2;
+/// `SlabEntry.tensor_flags` bit: tensors inside this slab use mixed quant types.
+/// When set, `SlabEntry.reserved` encodes `[gate_qt, up_qt, down_qt, 0x01]` (`0xFF` = absent).
+pub const SLAB_FLAG_MIXED_QUANT: u32 = 1 << 3;
+const SLAB_ROLE_QUANT_TAG: u8 = 0x01;
+const SLAB_ROLE_ABSENT: u8 = 0xFF;
+
+/// Pack per-role (`gate`, `up`, `down`) `QuantType` IDs into `SlabEntry.reserved`.
+pub fn encode_slab_role_quants(gate: Option<u32>, up: Option<u32>, down: Option<u32>) -> u32 {
+    let b0 = gate.and_then(|q| u8::try_from(q).ok()).unwrap_or(SLAB_ROLE_ABSENT);
+    let b1 = up.and_then(|q| u8::try_from(q).ok()).unwrap_or(SLAB_ROLE_ABSENT);
+    let b2 = down.and_then(|q| u8::try_from(q).ok()).unwrap_or(SLAB_ROLE_ABSENT);
+    u32::from_le_bytes([b0, b1, b2, SLAB_ROLE_QUANT_TAG])
+}
+
+/// Unpack per-role (`gate`, `up`, `down`) `QuantType` IDs from `SlabEntry.reserved`
+/// when [`SLAB_FLAG_MIXED_QUANT`] is set. Returns `None` if tag is absent/legacy.
+pub fn decode_slab_role_quants(reserved: u32) -> Option<[Option<u32>; 3]> {
+    let bytes = reserved.to_le_bytes();
+    if bytes[3] != SLAB_ROLE_QUANT_TAG {
+        return None;
+    }
+    let map = |b: u8| {
+        if b == SLAB_ROLE_ABSENT {
+            None
+        } else {
+            Some(u32::from(b))
+        }
+    };
+    Some([map(bytes[0]), map(bytes[1]), map(bytes[2])])
+}
+
 /// Alignment helper rounding `value` up to a multiple of power-of-two `align`.
 pub const fn align_up(value: u64, align: u64) -> u64 {
     if align == 0 {

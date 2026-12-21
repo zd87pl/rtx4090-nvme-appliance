@@ -4,6 +4,7 @@ pub mod args;
 pub mod bench;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emoe_format::{
@@ -12,7 +13,7 @@ use emoe_format::{
 };
 use emoe_io::{
     IoBackend, IoError, LinuxDirectIoBackend, LinuxIoUringBackend, PosixPreadBackend, StagingRing,
-    PAGE_ALIGN,
+    UringOpenOptions, PAGE_ALIGN,
 };
 use emoe_sim::json::JsonWriter;
 use emoe_sim::{run_simulation, SimConfig, WorkloadKind};
@@ -156,6 +157,7 @@ fn cmd_pack(rest: Vec<String>) -> Result<(), String> {
                 alignment: 4096,
                 enable_slab_crc32c: true,
                 enable_file_sha256: enable_sha256,
+                sidecar_output: None,
             },
         )
         .map_err(|e| format!("repack failed: {e}"))?
@@ -471,6 +473,11 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
 struct BenchIoRun {
     backend_name: String,
     direct_io: bool,
+    sqpoll_requested: bool,
+    sqpoll_active: bool,
+    sqpoll_fallback_reason: Option<String>,
+    fixed_files: bool,
+    registered_buffers: usize,
     pinned: bool,
     pinned_slots: usize,
     mode: IoAccessMode,
@@ -494,6 +501,14 @@ impl BenchIoRun {
         j.kv_str("mode", self.mode.as_str());
         j.kv_u64("queue_depth", self.queue_depth as u64);
         j.kv_bool("direct_io", self.direct_io);
+        j.kv_bool("sqpoll_requested", self.sqpoll_requested);
+        j.kv_bool("sqpoll_active", self.sqpoll_active);
+        j.kv_str_opt(
+            "sqpoll_fallback_reason",
+            self.sqpoll_fallback_reason.as_deref(),
+        );
+        j.kv_bool("fixed_files", self.fixed_files);
+        j.kv_u64("registered_buffers", self.registered_buffers as u64);
         j.kv_bool("pinned", self.pinned);
         j.kv_u64("pinned_slots", self.pinned_slots as u64);
         j.kv_u64("iterations", self.iterations as u64);
@@ -516,13 +531,16 @@ impl BenchIoRun {
     }
 
     fn format_line(&self) -> String {
-        format!(
-            "bench-io [{} | mode={} | qd={} | direct_io={} | pin={}]: {} reads, {:.2} MiB in {:.2} ms ({:.1} MB/s, {:.1} MiB/s, {:.0} IOPS) | p50={:.1}us p95={:.1}us p99={:.1}us p999={:.1}us | staging peak={}/{}",
+        let mut line = format!(
+            "bench-io [{} | mode={} | qd={} | direct_io={} | pin={} | sqpoll={} | reg_bufs={} | fixed_files={}]: {} reads, {:.2} MiB in {:.2} ms ({:.1} MB/s, {:.1} MiB/s, {:.0} IOPS) | p50={:.1}us p95={:.1}us p99={:.1}us p999={:.1}us | staging peak={}/{}",
             self.backend_name,
             self.mode,
             self.queue_depth,
             self.direct_io,
             self.pinned,
+            self.sqpoll_active,
+            self.registered_buffers,
+            self.fixed_files,
             self.iterations,
             self.bytes_read as f64 / (1024.0 * 1024.0),
             self.elapsed_ms,
@@ -535,7 +553,13 @@ impl BenchIoRun {
             self.latency.p999_us,
             self.staging_peak_in_use,
             self.staging_slots
-        )
+        );
+        if self.sqpoll_requested && !self.sqpoll_active {
+            if let Some(ref reason) = self.sqpoll_fallback_reason {
+                line.push_str(&format!(" | sqpoll_fallback={reason}"));
+            }
+        }
+        line
     }
 }
 
@@ -550,51 +574,132 @@ struct BenchIoOpts<'a> {
     staging_mb_explicit: Option<usize>,
     pin: bool,
     no_direct: bool,
+    sqpoll: bool,
     verify_crc: bool,
     seed: u64,
 }
 
-fn run_single_bench_io(opts: &BenchIoOpts<'_>) -> Result<BenchIoRun, String> {
-    let BenchIoOpts {
-        path,
-        reader,
-        backend_kind,
-        mode,
-        iterations,
-        workers,
-        queue_depth,
-        staging_mb_explicit,
-        pin,
-        no_direct,
-        verify_crc,
-        seed,
-    } = *opts;
-    let backend: Box<dyn IoBackend> = match backend_kind {
-        "posix" => Box::new(
-            PosixPreadBackend::open(path, workers, queue_depth, false)
-                .map_err(|e| e.to_string())?,
-        ),
-        "posix-nocache" => Box::new(
-            PosixPreadBackend::open(path, workers, queue_depth, !no_direct)
-                .map_err(|e| e.to_string())?,
-        ),
+struct OpenedBenchBackend {
+    backend: Box<dyn IoBackend>,
+    sqpoll_active: bool,
+    sqpoll_fallback_reason: Option<String>,
+    fixed_files: bool,
+    registered_buffers: usize,
+}
+
+fn open_bench_io_backend(
+    opts: &BenchIoOpts<'_>,
+    ring: &Arc<StagingRing>,
+) -> Result<OpenedBenchBackend, String> {
+    match opts.backend_kind {
+        "posix" => Ok(OpenedBenchBackend {
+            backend: Box::new(
+                PosixPreadBackend::open(opts.path, opts.workers, opts.queue_depth, false)
+                    .map_err(|e| e.to_string())?,
+            ),
+            sqpoll_active: false,
+            sqpoll_fallback_reason: opts
+                .sqpoll
+                .then(|| "SQPOLL requires Linux io_uring backend; running posix".to_string()),
+            fixed_files: false,
+            registered_buffers: 0,
+        }),
+        "posix-nocache" => Ok(OpenedBenchBackend {
+            backend: Box::new(
+                PosixPreadBackend::open(opts.path, opts.workers, opts.queue_depth, !opts.no_direct)
+                    .map_err(|e| e.to_string())?,
+            ),
+            sqpoll_active: false,
+            sqpoll_fallback_reason: opts.sqpoll.then(|| {
+                "SQPOLL requires Linux io_uring backend; running posix-nocache".to_string()
+            }),
+            fixed_files: false,
+            registered_buffers: 0,
+        }),
         "o-direct" => {
-            if no_direct {
+            if opts.no_direct {
                 return Err(
                     "--no-direct is incompatible with --backend o-direct (use posix or io-uring)"
                         .into(),
                 );
             }
-            Box::new(
-                LinuxDirectIoBackend::open(path, workers, queue_depth)
-                    .map_err(|e| e.to_string())?,
-            )
+            Ok(OpenedBenchBackend {
+                backend: Box::new(
+                    LinuxDirectIoBackend::open(opts.path, opts.workers, opts.queue_depth)
+                        .map_err(|e| e.to_string())?,
+                ),
+                sqpoll_active: false,
+                sqpoll_fallback_reason: opts.sqpoll.then(|| {
+                    "SQPOLL requires Linux io_uring backend; running o-direct".to_string()
+                }),
+                fixed_files: false,
+                registered_buffers: 0,
+            })
         }
-        "io-uring" => Box::new(
-            LinuxIoUringBackend::open(path, queue_depth, !no_direct).map_err(|e| e.to_string())?,
-        ),
-        other => return Err(format!("unknown backend '{other}'")),
-    };
+        "io-uring" => {
+            let uopts = UringOpenOptions {
+                use_direct: !opts.no_direct,
+                register_files: true,
+                enable_sqpoll: opts.sqpoll,
+                sq_thread_idle_ms: 2000,
+            };
+            match LinuxIoUringBackend::open_with_options(opts.path, opts.queue_depth, uopts) {
+                Ok(uring) => {
+                    let _ = uring.try_register_staging_ring(ring);
+                    let sqpoll_active = uring.sqpoll_active();
+                    let sqpoll_fallback_reason = if opts.sqpoll && !sqpoll_active {
+                        uring.sqpoll_fallback_reason().map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let fixed_files = uring.registered_files_active();
+                    let registered_buffers = uring.registered_buffers_count();
+                    Ok(OpenedBenchBackend {
+                        backend: Box::new(uring),
+                        sqpoll_active,
+                        sqpoll_fallback_reason,
+                        fixed_files,
+                        registered_buffers,
+                    })
+                }
+                Err(IoError::Unsupported(_)) if opts.sqpoll => Ok(OpenedBenchBackend {
+                    backend: Box::new(
+                        PosixPreadBackend::open(
+                            opts.path,
+                            opts.workers,
+                            opts.queue_depth,
+                            !opts.no_direct,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
+                    sqpoll_active: false,
+                    sqpoll_fallback_reason: Some(
+                        "SQPOLL/io_uring unsupported on non-Linux host; running posix-nocache fallback"
+                            .to_string(),
+                    ),
+                    fixed_files: false,
+                    registered_buffers: 0,
+                }),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        other => Err(format!("unknown backend '{other}'")),
+    }
+}
+
+fn run_single_bench_io(opts: &BenchIoOpts<'_>) -> Result<BenchIoRun, String> {
+    let BenchIoOpts {
+        reader,
+        mode,
+        iterations,
+        queue_depth,
+        staging_mb_explicit,
+        pin,
+        sqpoll,
+        verify_crc,
+        seed,
+        ..
+    } = *opts;
 
     let unit_bytes = if mode == IoAccessMode::Random4k {
         PAGE_ALIGN
@@ -608,7 +713,9 @@ fn run_single_bench_io(opts: &BenchIoOpts<'_>) -> Result<BenchIoRun, String> {
             .max(PAGE_ALIGN)
     };
     let slot_count = compute_slot_count(staging_mb_explicit, queue_depth, unit_bytes, iterations);
-    let ring = StagingRing::new(slot_count, unit_bytes, pin).map_err(|e| e.to_string())?;
+    let ring = Arc::new(StagingRing::new(slot_count, unit_bytes, pin).map_err(|e| e.to_string())?);
+    let opened = open_bench_io_backend(opts, &ring)?;
+    let backend = opened.backend;
     let zipf_cdf = if mode == IoAccessMode::Zipf {
         build_zipf_cdf(reader.slabs().len(), 1.25)
     } else {
@@ -701,6 +808,11 @@ fn run_single_bench_io(opts: &BenchIoOpts<'_>) -> Result<BenchIoRun, String> {
     Ok(BenchIoRun {
         backend_name: backend.backend_name().to_string(),
         direct_io: backend.supports_direct_io(),
+        sqpoll_requested: sqpoll,
+        sqpoll_active: opened.sqpoll_active,
+        sqpoll_fallback_reason: opened.sqpoll_fallback_reason,
+        fixed_files: opened.fixed_files,
+        registered_buffers: opened.registered_buffers,
         pinned: pin && st.pinned_slots == st.slot_count,
         pinned_slots: st.pinned_slots,
         mode,
@@ -734,6 +846,7 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
     let mut staging_mb_explicit: Option<usize> = None;
     let mut pin = false;
     let mut no_direct = false;
+    let mut sqpoll = false;
     let mut verify_crc = false;
     let mut seed = 42u64;
     let mut json_out = false;
@@ -745,7 +858,7 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
                     "USAGE: emoe bench-io --model <file.emoe> \
 [--backend posix|posix-nocache|o-direct|io-uring] [--mode seq|rand|zipf|4k] \
 [--iterations N] [--workers W] [--queue-depth Q] [--qd-sweep Q1,Q2,...] \
-[--staging-mb M] [--pin] [--no-direct] [--verify-crc] [--seed S] [--json]"
+[--staging-mb M] [--pin] [--no-direct] [--sqpoll] [--verify-crc] [--seed S] [--json]"
                 );
                 return Err("__HELP__".into());
             }
@@ -765,6 +878,7 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
             "--staging-mb" => staging_mb_explicit = Some(c.parse_value("--staging-mb")?),
             "--pin" => pin = true,
             "--no-direct" => no_direct = true,
+            "--sqpoll" => sqpoll = true,
             "--verify-crc" => verify_crc = true,
             "--seed" => seed = c.parse_value("--seed")?,
             "--json" => json_out = true,
@@ -802,6 +916,7 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
                 staging_mb_explicit,
                 pin,
                 no_direct,
+                sqpoll,
                 verify_crc,
                 seed,
             })?);
@@ -813,6 +928,14 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
             j.kv_str("backend", &runs[0].backend_name);
             j.kv_str("mode", mode.as_str());
             j.kv_bool("direct_io", runs[0].direct_io);
+            j.kv_bool("sqpoll_requested", sqpoll);
+            j.kv_bool("sqpoll_active", runs.iter().all(|r| r.sqpoll_active));
+            j.kv_str_opt(
+                "sqpoll_fallback_reason",
+                runs.iter()
+                    .find_map(|r| r.sqpoll_fallback_reason.as_deref()),
+            );
+            j.kv_bool("fixed_files", runs.iter().all(|r| r.fixed_files));
             j.kv_bool("pinned", runs.iter().all(|r| r.pinned));
             j.key("results");
             j.begin_arr();
@@ -848,6 +971,7 @@ fn cmd_bench_io(rest: Vec<String>) -> Result<(), String> {
             staging_mb_explicit,
             pin,
             no_direct,
+            sqpoll,
             verify_crc,
             seed,
         })?;
@@ -1015,6 +1139,7 @@ mod tests {
             staging_mb_explicit: None,
             pin: false,
             no_direct: true,
+            sqpoll: false,
             verify_crc: false,
             seed: 42,
         })
@@ -1023,6 +1148,78 @@ mod tests {
         assert_eq!(sweep.bytes_read, 24 * PAGE_ALIGN as u64);
         assert_eq!(sweep.staging_slots, 24); // proves .clamp(2, 16) is gone!
         assert_eq!(sweep.latency.samples, 24);
+        assert!(!sweep.sqpoll_requested);
+        assert!(!sweep.sqpoll_active);
+
+        // Verify --sqpoll cleanly falls back on non-Linux / non-io-uring backends.
+        let sqpoll_posix = run_single_bench_io(&BenchIoOpts {
+            path: &p,
+            reader: &reader,
+            backend_kind: "posix-nocache",
+            mode: IoAccessMode::Seq,
+            iterations: 8,
+            workers: 2,
+            queue_depth: 4,
+            staging_mb_explicit: None,
+            pin: false,
+            no_direct: true,
+            sqpoll: true,
+            verify_crc: false,
+            seed: 42,
+        })
+        .expect("sqpoll fallback on posix-nocache");
+        assert!(sqpoll_posix.sqpoll_requested);
+        assert!(!sqpoll_posix.sqpoll_active);
+        assert!(sqpoll_posix.sqpoll_fallback_reason.is_some());
+        assert!(!sqpoll_posix.fixed_files);
+        assert_eq!(sqpoll_posix.registered_buffers, 0);
+
+        let mut j = JsonWriter::new();
+        sqpoll_posix.write_json_obj(&mut j);
+        let json = j.finish();
+        assert!(json.contains("\"sqpoll_requested\":true"));
+        assert!(json.contains("\"sqpoll_active\":false"));
+        assert!(json.contains("\"sqpoll_fallback_reason\":"));
+        assert!(json.contains("\"fixed_files\":false"));
+        assert!(json.contains("\"registered_buffers\":0"));
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let code = run_cli(
+                vec![
+                    "emoe".into(),
+                    "bench-io".into(),
+                    "--model".into(),
+                    p.display().to_string(),
+                    "--backend".into(),
+                    "io-uring".into(),
+                    "--sqpoll".into(),
+                    "--iterations".into(),
+                    "4".into(),
+                    "--queue-depth".into(),
+                    "4".into(),
+                    "--no-direct".into(),
+                    "--json".into(),
+                ],
+                None,
+            );
+            assert_eq!(code, 0);
+
+            let strict_code = run_cli(
+                vec![
+                    "emoe".into(),
+                    "bench-io".into(),
+                    "--model".into(),
+                    p.display().to_string(),
+                    "--backend".into(),
+                    "io-uring".into(),
+                    "--iterations".into(),
+                    "4".into(),
+                ],
+                None,
+            );
+            assert_eq!(strict_code, 1);
+        }
 
         let _ = std::fs::remove_file(&p);
     }

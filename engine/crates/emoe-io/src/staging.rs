@@ -41,6 +41,9 @@ struct Slot {
 }
 
 struct RingInner {
+    // INVARIANT: `slots` length never changes and slot `AlignedBuf` allocations never move
+    // or reallocate after `StagingRing::new`, so registered `io_uring` buffer ranges remain
+    // address-stable for the entire lifetime of an `Arc<StagingRing>`.
     slots: Vec<Slot>,
     cursor: usize,
     in_use: usize,
@@ -137,6 +140,20 @@ impl StagingRing {
 
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
+    }
+
+    /// Return `(base_ptr, byte_len)` for every slot buffer in index order.
+    ///
+    /// Callers registering these pointers with the kernel (e.g. `IORING_REGISTER_BUFFERS`)
+    /// MUST retain an `Arc<StagingRing>` until after kernel unregistration completes.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn slot_buffer_ranges(&self) -> Vec<(*mut u8, usize)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .slots
+            .iter_mut()
+            .map(|s| (s.buf.as_mut_ptr(), s.buf.len()))
+            .collect()
     }
 
     /// Attempt to acquire a free slot without blocking; transitions `Free -> ReadingFromNvme`.

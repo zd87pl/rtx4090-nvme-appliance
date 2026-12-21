@@ -39,6 +39,11 @@ pub enum QuantType {
     Q4K = 5,
     Q2K = 6,
     Iq2Xxs = 7,
+    Q5K = 8,
+    Q6K = 9,
+    Iq2Xs = 10,
+    Iq3Xxs = 11,
+    Iq4Xs = 12,
 }
 
 impl QuantType {
@@ -52,6 +57,11 @@ impl QuantType {
             5 => Ok(Self::Q4K),
             6 => Ok(Self::Q2K),
             7 => Ok(Self::Iq2Xxs),
+            8 => Ok(Self::Q5K),
+            9 => Ok(Self::Q6K),
+            10 => Ok(Self::Iq2Xs),
+            11 => Ok(Self::Iq3Xxs),
+            12 => Ok(Self::Iq4Xs),
             other => Err(FormatError::InvalidHeader(format!(
                 "unknown quant_type id: {other}"
             ))),
@@ -68,6 +78,11 @@ impl QuantType {
             Self::Q4K => "Q4_K",
             Self::Q2K => "Q2_K",
             Self::Iq2Xxs => "IQ2_XXS",
+            Self::Q5K => "Q5_K",
+            Self::Q6K => "Q6_K",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq4Xs => "IQ4_XS",
         }
     }
 
@@ -76,7 +91,14 @@ impl QuantType {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q8_0 | Self::Q4_0 => 32,
-            Self::Q4K | Self::Q2K | Self::Iq2Xxs => 256,
+            Self::Q4K
+            | Self::Q2K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq3Xxs
+            | Self::Iq4Xs => 256,
         }
     }
 
@@ -90,6 +112,11 @@ impl QuantType {
             Self::Q4K => 144,   // ggml Q4_K block
             Self::Q2K => 84,    // ggml Q2_K block
             Self::Iq2Xxs => 66, // ggml IQ2_XXS block
+            Self::Q5K => 176,   // ggml Q5_K block: 2*f16 + 12 + 32 + 128
+            Self::Q6K => 210,   // ggml Q6_K block: 128 + 64 + 16 + f16
+            Self::Iq2Xs => 74,  // ggml IQ2_XS block: f16 + 32*u16 + 8
+            Self::Iq3Xxs => 98, // ggml IQ3_XXS block: f16 + 96
+            Self::Iq4Xs => 136, // ggml IQ4_XS block: f16 + u16 + 4 + 128
         }
     }
 
@@ -117,7 +144,12 @@ impl FromStr for QuantType {
             "Q4_0" | "Q4" => Ok(Self::Q4_0),
             "Q4_K" | "Q4K" | "Q4_K_M" => Ok(Self::Q4K),
             "Q2_K" | "Q2K" => Ok(Self::Q2K),
+            "Q5_K" | "Q5K" | "Q5_K_M" | "Q5_K_S" => Ok(Self::Q5K),
+            "Q6_K" | "Q6K" | "Q6_K_L" => Ok(Self::Q6K),
             "IQ2_XXS" | "IQ2XXS" => Ok(Self::Iq2Xxs),
+            "IQ2_XS" | "IQ2XS" => Ok(Self::Iq2Xs),
+            "IQ3_XXS" | "IQ3XXS" => Ok(Self::Iq3Xxs),
+            "IQ4_XS" | "IQ4XS" => Ok(Self::Iq4Xs),
             other => Err(FormatError::InvalidHeader(format!(
                 "unsupported quant_type '{other}'"
             ))),
