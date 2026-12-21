@@ -168,6 +168,15 @@ mod tests {
         assert_eq!(st.prefill_warm_hits, 4);
         assert_eq!(st.vram_hits, 4);
         assert_eq!(st.nvme_misses, 3);
+        assert_eq!(st.bytes_read_nvme_prefill, 4 * 4096);
+        assert_eq!(st.bytes_read_nvme_demand, 3 * 4096);
+        assert_eq!(
+            st.bytes_read_nvme_prefill + st.bytes_read_nvme_demand,
+            st.bytes_read_nvme
+        );
+        assert!((st.nvme_prefill_byte_fraction() - (4.0 / 7.0)).abs() < 1e-6);
+        assert!((st.ram_hit_rate() - 0.0).abs() < 1e-6);
+        assert_eq!(st.evictions_total(), st.evictions_vram + st.evictions_ram);
         assert_eq!(st.max_layer_misses, 3);
         assert_eq!(st.worst_layer_id, Some(2));
         assert!((st.worst_layer_miss_rate - 1.0).abs() < 1e-6);

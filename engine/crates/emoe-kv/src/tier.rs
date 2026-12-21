@@ -40,6 +40,10 @@ pub struct KvCacheStats {
     pub evictions_ram: u64,
     pub sessions_evicted: u64,
     pub bytes_read_nvme: u64,
+    /// Demand-path NVMe bytes read on cache misses during `touch_page`.
+    pub bytes_read_nvme_demand: u64,
+    /// Prefill-warm NVMe bytes read during `prefill_warm`.
+    pub bytes_read_nvme_prefill: u64,
     pub bytes_uploaded_h2d: u64,
     pub sub_page_amplification_bytes: u64,
     pub vram_used_bytes: u64,
@@ -70,12 +74,33 @@ impl KvCacheStats {
         }
     }
 
+    pub fn ram_hit_rate(&self) -> f64 {
+        let t = self.total_requests();
+        if t == 0 {
+            0.0
+        } else {
+            self.ram_hits as f64 / t as f64
+        }
+    }
+
     pub fn nvme_miss_rate(&self) -> f64 {
         let t = self.total_requests();
         if t == 0 {
             0.0
         } else {
             self.nvme_misses as f64 / t as f64
+        }
+    }
+
+    pub fn evictions_total(&self) -> u64 {
+        self.evictions_vram.saturating_add(self.evictions_ram)
+    }
+
+    pub fn nvme_prefill_byte_fraction(&self) -> f64 {
+        if self.bytes_read_nvme == 0 {
+            0.0
+        } else {
+            self.bytes_read_nvme_prefill as f64 / self.bytes_read_nvme as f64
         }
     }
 }
@@ -361,6 +386,7 @@ impl KvTierCache {
         inner.vram_used += desc.byte_len;
         inner.stats.nvme_misses += 1;
         inner.stats.bytes_read_nvme += desc.byte_len;
+        inner.stats.bytes_read_nvme_demand += desc.byte_len;
         inner.stats.bytes_uploaded_h2d += desc.byte_len;
         inner.stats.sub_page_amplification_bytes += inner.layout.read_amplification_bytes();
         inner.record_layer(page.layer, false);
@@ -426,6 +452,7 @@ impl KvTierCache {
                     );
                     inner.vram_used += desc.byte_len;
                     inner.stats.bytes_read_nvme += desc.byte_len;
+                    inner.stats.bytes_read_nvme_prefill += desc.byte_len;
                     inner.stats.bytes_uploaded_h2d += desc.byte_len;
                     inner.stats.sub_page_amplification_bytes +=
                         inner.layout.read_amplification_bytes();
@@ -444,6 +471,7 @@ impl KvTierCache {
                 );
                 inner.ram_used += desc.byte_len;
                 inner.stats.bytes_read_nvme += desc.byte_len;
+                inner.stats.bytes_read_nvme_prefill += desc.byte_len;
                 inner.stats.sub_page_amplification_bytes += inner.layout.read_amplification_bytes();
                 inner.stats.prefill_warmed_pages += 1;
                 rep.warmed_nvme_to_ram += 1;
