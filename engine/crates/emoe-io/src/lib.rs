@@ -14,7 +14,10 @@ pub use backend::{
 };
 pub use gpu::{GpuTransferBackend, SimulatedGpuTransfer, TransferStats, TransferTicket};
 pub use linux_direct::{o_direct_flag_for_arch, LinuxDirectIoBackend, LINUX_O_DIRECT};
-pub use linux_uring::{uring_abi, LinuxIoUringBackend};
+pub use linux_uring::{
+    find_fixed_buffer, uring_abi, validate_buffer_registration_ranges, FixedSlotTable,
+    LinuxIoUringBackend, RegisteredBuffer, UringOpenOptions,
+};
 pub use posix::PosixPreadBackend;
 pub use staging::{
     SlotState, StagingRing, StagingStats, DEFAULT_MIN_SLOT_BYTES, DEFAULT_STAGING_TOTAL_BYTES,
@@ -74,8 +77,127 @@ mod tests {
         assert_eq!(offset_of!(IoUringParams, sq_off), 40);
         assert_eq!(offset_of!(IoUringParams, cq_off), 80);
 
+        assert_eq!(size_of::<IoVec>(), 2 * size_of::<usize>());
+        assert_eq!(offset_of!(IoVec, iov_base), 0);
+        assert_eq!(offset_of!(IoVec, iov_len), size_of::<usize>());
+
+        assert_eq!(IORING_OP_READ_FIXED, 4);
+        assert_eq!(IORING_OP_READ, 22);
+        assert_eq!(IOSQE_FIXED_FILE, 1 << 0);
+        assert_eq!(IORING_SETUP_SQPOLL, 1 << 1);
+        assert_eq!(IORING_SETUP_CQSIZE, 1 << 3);
+        assert_eq!(IORING_SQ_NEED_WAKEUP, 1 << 0);
+        assert_eq!(IORING_ENTER_GETEVENTS, 1 << 0);
+        assert_eq!(IORING_ENTER_SQ_WAKEUP, 1 << 1);
+        assert_eq!(IORING_ENTER_EXT_ARG, 1 << 3);
+        assert_eq!(IORING_REGISTER_BUFFERS, 0);
+        assert_eq!(IORING_UNREGISTER_BUFFERS, 1);
+        assert_eq!(IORING_REGISTER_FILES, 2);
+        assert_eq!(IORING_UNREGISTER_FILES, 3);
+
         assert_eq!(o_direct_flag_for_arch("x86_64"), 0x4000);
         assert_eq!(o_direct_flag_for_arch("aarch64"), 0x10000);
+    }
+
+    #[test]
+    fn fixed_slot_table_and_registered_buffer_matching() {
+        let mut tbl: FixedSlotTable<u64> = FixedSlotTable::new(4);
+        assert_eq!(tbl.capacity(), 4);
+        assert!(tbl.is_empty());
+
+        let u0 = tbl.insert(10).expect("u0");
+        let u1 = tbl.insert(20).expect("u1");
+        let u2 = tbl.insert(30).expect("u2");
+        let u3 = tbl.insert(40).expect("u3");
+        assert!(tbl.is_full());
+        assert_eq!(tbl.insert(50), Err(50));
+        assert_eq!(tbl.len(), 4);
+
+        // Stale/invalid/zero-gen tokens rejected safely.
+        assert_eq!(tbl.take(0), None);
+        assert_eq!(tbl.take(FixedSlotTable::<u64>::pack_user_data(99, 1)), None);
+        assert_eq!(tbl.take(FixedSlotTable::<u64>::pack_user_data(0, 999)), None);
+
+        // Take and verify generation bump rejects old token.
+        assert_eq!(tbl.take(u1), Some(20));
+        assert_eq!(tbl.take(u1), None);
+        let u1_reused = tbl.insert(200).expect("reuse slot");
+        assert_eq!(
+            FixedSlotTable::<u64>::unpack_user_data(u1_reused).0,
+            FixedSlotTable::<u64>::unpack_user_data(u1).0
+        );
+        assert_ne!(u1_reused, u1);
+        assert_eq!(tbl.take(u1), None);
+
+        // Rollback frees the slot immediately.
+        assert_eq!(tbl.rollback(u2), Some(30));
+        assert_eq!(tbl.len(), 3);
+        assert_eq!(tbl.take(u0), Some(10));
+        assert_eq!(tbl.take(u3), Some(40));
+        assert_eq!(tbl.take(u1_reused), Some(200));
+        assert!(tbl.is_empty());
+
+        // Registered buffer validation & lookup (fast path + scan + bounds/overflow).
+        assert!(validate_buffer_registration_ranges(&[]).is_err());
+        assert!(validate_buffer_registration_ranges(&[(0, 4096)]).is_err());
+        assert!(validate_buffer_registration_ranges(&[(4096, 0)]).is_err());
+        assert!(validate_buffer_registration_ranges(&[(usize::MAX - 16, 4096)]).is_err());
+
+        let too_many: Vec<(usize, usize)> = (0..(u16::MAX as usize + 2))
+            .map(|i| (0x10000 + i * 4096, 4096))
+            .collect();
+        assert!(validate_buffer_registration_ranges(&too_many).is_err());
+
+        let ranges = validate_buffer_registration_ranges(&[
+            (0x10_0000, 16384),
+            (0x20_0000, 16384),
+            (0x30_0000, 8192),
+        ])
+        .expect("valid ranges");
+        assert_eq!(find_fixed_buffer(&ranges, 0, 0x10_0000, 16384), Some(0));
+        assert_eq!(find_fixed_buffer(&ranges, 1, 0x20_1000, 4096), Some(1));
+        // Wrong preferred slot still finds buffer via fallback scan.
+        assert_eq!(find_fixed_buffer(&ranges, 0, 0x30_0000, 8192), Some(2));
+        // Past-end, cross-buffer, and overflow rejected.
+        assert_eq!(find_fixed_buffer(&ranges, 2, 0x30_1000, 8192), None);
+        assert_eq!(find_fixed_buffer(&ranges, 0, 0x40_0000, 4096), None);
+        assert_eq!(find_fixed_buffer(&ranges, 0, usize::MAX - 8, 4096), None);
+
+        let opts = UringOpenOptions::default();
+        assert!(opts.use_direct);
+        assert!(opts.register_files);
+        assert!(!opts.enable_sqpoll);
+        assert_eq!(opts.sq_thread_idle_ms, 2000);
+
+        // Verify StagingRing::slot_buffer_ranges produces valid, unique, page-aligned ranges
+        // accepted by validate_buffer_registration_ranges and matched by find_fixed_buffer.
+        let ring = StagingRing::new(4, 8192, false).expect("ring");
+        let raw_ranges = ring.slot_buffer_ranges();
+        assert_eq!(raw_ranges.len(), 4);
+        let usize_ranges: Vec<(usize, usize)> = raw_ranges
+            .iter()
+            .map(|&(p, l)| {
+                assert_eq!(p as usize % PAGE_ALIGN, 0);
+                assert_eq!(l, 8192);
+                (p as usize, l)
+            })
+            .collect();
+        let reg = validate_buffer_registration_ranges(&usize_ranges).expect("validate ring ranges");
+        for (i, &(base, len)) in usize_ranges.iter().enumerate() {
+            assert_eq!(find_fixed_buffer(&reg, i, base, len), Some(i as u16));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(matches!(
+                LinuxIoUringBackend::open_with_options("/nonexistent", 16, opts),
+                Err(IoError::Unsupported(_))
+            ));
+            let stub = LinuxIoUringBackend;
+            assert!(!stub.sqpoll_active());
+            assert!(!stub.registered_files_active());
+            assert_eq!(stub.registered_buffers_count(), 0);
+            assert!(stub.sqpoll_fallback_reason().is_some());
+        }
     }
 
     #[test]
