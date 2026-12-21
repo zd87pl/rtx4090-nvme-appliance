@@ -7,6 +7,8 @@ use crate::aligned::{AlignedBuf, PAGE_ALIGN};
 use crate::backend::{IoBackend, IoError, IoRequest};
 
 pub const DEFAULT_STAGING_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum default slot size so MoE expert slabs (typically 4-12 MiB) fit safely in `default_64mib`.
+pub const DEFAULT_MIN_SLOT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Lifecycle state machine for one pinned staging buffer slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,10 +94,36 @@ impl StagingRing {
         })
     }
 
-    /// Create a default 64 MiB ring split across `slot_count` (minimum 2 for double-buffering).
+    /// Create a default 64 MiB ring split across `slot_count` (minimum 2 for double-buffering),
+    /// guarding against shrinking any slot below [`DEFAULT_MIN_SLOT_BYTES`] (4 MiB).
     pub fn default_64mib(slot_count: usize, pin: bool) -> Result<Self, IoError> {
-        let count = slot_count.max(2);
-        let slot_bytes = DEFAULT_STAGING_TOTAL_BYTES / count;
+        Self::with_min_slot_bytes(
+            DEFAULT_STAGING_TOTAL_BYTES,
+            slot_count,
+            DEFAULT_MIN_SLOT_BYTES,
+            pin,
+        )
+    }
+
+    /// Create a staging ring bounded by `total_bytes`, guaranteeing each slot is at least
+    /// `min_slot_bytes` (rounded up to 4096 B). When `requested_slots` would shrink slots below
+    /// `min_slot_bytes`, the effective slot count is capped (minimum 2 for double-buffering).
+    pub fn with_min_slot_bytes(
+        total_bytes: usize,
+        requested_slots: usize,
+        min_slot_bytes: usize,
+        pin: bool,
+    ) -> Result<Self, IoError> {
+        let min_aligned = ((min_slot_bytes.max(PAGE_ALIGN)) + PAGE_ALIGN - 1) & !(PAGE_ALIGN - 1);
+        if total_bytes < min_aligned.saturating_mul(2) {
+            return Err(IoError::InvalidArgument(format!(
+                "total_bytes {total_bytes} cannot hold 2 double-buffered slots of {min_aligned} B"
+            )));
+        }
+        let max_slots = total_bytes / min_aligned;
+        let count = requested_slots.max(2).min(max_slots);
+        let raw_slot_bytes = (total_bytes / count) & !(PAGE_ALIGN - 1);
+        let slot_bytes = raw_slot_bytes.max(min_aligned);
         Self::new(count, slot_bytes, pin)
     }
 
@@ -208,25 +236,35 @@ impl StagingRing {
         Ok(())
     }
 
-    /// Transition `ReadyForH2D -> UploadingH2D` and copy out or inspect bytes safely via closure.
+    /// Transition `ReadyForH2D -> UploadingH2D`, release the ring mutex, and invoke `f`
+    /// over the valid slice so H2D DMA submission never holds the staging ring lock.
     pub fn begin_h2d_upload<R, F>(&self, slot_idx: usize, f: F) -> Result<R, IoError>
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let slot = inner
-            .slots
-            .get_mut(slot_idx)
-            .ok_or_else(|| IoError::InvalidSlotState(format!("bad slot {slot_idx}")))?;
-        if slot.state != SlotState::ReadyForH2D {
-            return Err(IoError::InvalidSlotState(format!(
-                "slot {slot_idx} expected ReadyForH2D, got {:?}",
-                slot.state
-            )));
-        }
-        slot.state = SlotState::UploadingH2D;
-        let out = f(&slot.buf.as_slice()[..slot.bytes_valid]);
-        Ok(out)
+        let (ptr, bytes_valid) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = inner
+                .slots
+                .get_mut(slot_idx)
+                .ok_or_else(|| IoError::InvalidSlotState(format!("bad slot {slot_idx}")))?;
+            if slot.state != SlotState::ReadyForH2D {
+                return Err(IoError::InvalidSlotState(format!(
+                    "slot {slot_idx} expected ReadyForH2D, got {:?}",
+                    slot.state
+                )));
+            }
+            slot.state = SlotState::UploadingH2D;
+            (slot.buf.as_ptr(), slot.bytes_valid)
+        };
+        // SAFETY: slot transitioned to UploadingH2D before unlocking; no thread may mutate,
+        // reuse, or drop its buffer until the owner calls `release_slot(slot_idx)`.
+        let data = if bytes_valid == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, bytes_valid) }
+        };
+        Ok(f(data))
     }
 
     /// Release a slot back to `Free` from any non-Free state (also handles failed reads).

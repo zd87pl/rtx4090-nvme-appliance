@@ -31,6 +31,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "emoe-kv"
+version = "0.1.0"
+
+[[package]]
 name = "emoe-prefetch"
 version = "0.1.0"
 dependencies = [

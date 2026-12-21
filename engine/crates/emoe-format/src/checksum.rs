@@ -1,9 +1,10 @@
-//! Castagnoli CRC32C and FIPS 180-4 SHA-256 implemented with zero dependencies.
+//! Castagnoli CRC32C (hardware-accelerated SSE4.2 / ARMv8 CRC32C with slicing-by-8 fallback)
+//! and FIPS 180-4 SHA-256 implemented with zero dependencies.
 
 const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 
-const fn make_crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn make_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -16,13 +17,128 @@ const fn make_crc32c_table() -> [u32; 256] {
             }
             j += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut k = 0;
+        while k < 256 {
+            let prev = tables[t - 1][k];
+            tables[t][k] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            k += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+const CRC32C_TABLES: [[u32; 256]; 8] = make_crc32c_tables();
+
+/// Portable slicing-by-8 CRC32C update over raw (uninverted) state.
+pub fn crc32c_update_slicing8(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    while bytes.len() >= 8 {
+        let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ crc;
+        let hi = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][(hi >> 24) as usize];
+        bytes = &bytes[8..];
+    }
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = CRC32C_TABLES[0][idx] ^ (crc >> 8);
+    }
+    crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_update_sse42(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut crc64 = u64::from(crc);
+    while bytes.len() >= 8 {
+        let word = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        crc64 = unsafe { _mm_crc32_u64(crc64, word) };
+        bytes = &bytes[8..];
+    }
+    crc = crc64 as u32;
+    for &b in bytes {
+        crc = unsafe { _mm_crc32_u8(crc, b) };
+    }
+    crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_update_arm_crc(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    while bytes.len() >= 8 {
+        let word = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        unsafe {
+            core::arch::asm!(
+                "crc32cx {crc:w}, {crc:w}, {val:x}",
+                crc = inout(reg) crc,
+                val = in(reg) word,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        bytes = &bytes[8..];
+    }
+    for &b in bytes {
+        let bv = u32::from(b);
+        unsafe {
+            core::arch::asm!(
+                "crc32cb {crc:w}, {crc:w}, {val:w}",
+                crc = inout(reg) crc,
+                val = in(reg) bv,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    crc
+}
+
+fn crc32c_update_dispatch(crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.2") {
+            return unsafe { crc32c_update_sse42(crc, bytes) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            return unsafe { crc32c_update_arm_crc(crc, bytes) };
+        }
+    }
+    crc32c_update_slicing8(crc, bytes)
+}
+
+/// Active runtime CRC32C implementation name.
+pub fn crc32c_backend_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.2") {
+            return "sse4.2";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            return "armv8-crc32c";
+        }
+    }
+    "slicing-by-8"
+}
 
 /// Compute CRC32C (Castagnoli) checksum for a byte slice.
 pub fn crc32c(bytes: &[u8]) -> u32 {
@@ -49,12 +165,7 @@ impl Crc32cHasher {
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
-        let mut crc = self.state;
-        for &b in bytes {
-            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-            crc = CRC32C_TABLE[idx] ^ (crc >> 8);
-        }
-        self.state = crc;
+        self.state = crc32c_update_dispatch(self.state, bytes);
     }
 
     pub fn finalize(self) -> u32 {
@@ -295,6 +406,63 @@ mod tests {
         h.update(b"1234");
         h.update(b"56789");
         assert_eq!(h.finalize(), 0xE306_9283);
+    }
+
+    #[test]
+    fn crc32c_fast_paths_match_naive_oracle() {
+        fn naive_crc32c(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    if crc & 1 != 0 {
+                        crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        }
+
+        let mut data = vec![0u8; 4096 + 37];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for b in &mut data {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+
+        for len in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 31, 63, 64, 127, 513, 4096] {
+            for start in [0usize, 1, 3, 7] {
+                let slice = &data[start..start + len];
+                let oracle = naive_crc32c(slice);
+                assert_eq!(
+                    crc32c(slice),
+                    oracle,
+                    "dispatch mismatch ({}) start={start} len={len}",
+                    crc32c_backend_name()
+                );
+                assert_eq!(
+                    !crc32c_update_slicing8(0xFFFF_FFFF, slice),
+                    oracle,
+                    "slicing-by-8 mismatch start={start} len={len}"
+                );
+            }
+        }
+
+        // Chunked streaming test across misaligned boundaries.
+        let mut h = Crc32cHasher::new();
+        let mut pos = 0;
+        let mut step = 1;
+        while pos < data.len() {
+            let end = (pos + step).min(data.len());
+            h.update(&data[pos..end]);
+            pos = end;
+            step = (step % 13) + 1;
+        }
+        assert_eq!(h.finalize(), naive_crc32c(&data));
     }
 
     #[test]

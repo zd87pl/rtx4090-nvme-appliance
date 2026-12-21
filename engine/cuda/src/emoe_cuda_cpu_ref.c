@@ -19,6 +19,7 @@ struct emoe_cuda_ctx {
     uint32_t num_streams;
     uint64_t event_ns[EMOE_CUDA_MAX_EVENTS];
     uint8_t event_recorded[EMOE_CUDA_MAX_EVENTS];
+    uint8_t sync_event_recorded[EMOE_CUDA_MAX_EVENTS];
 };
 
 static uint64_t monotonic_ns(void) {
@@ -216,6 +217,47 @@ emoe_status_t emoe_cuda_stream_sync(emoe_cuda_ctx_t *ctx, uint32_t stream_id) {
     if (!ctx || stream_id >= ctx->num_streams) {
         return EMOE_ERR_INVALID_ARG;
     }
+    return EMOE_OK;
+}
+
+emoe_status_t emoe_cuda_record_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+) {
+    if (!ctx || stream_id >= ctx->num_streams || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    ctx->sync_event_recorded[sync_event_id] = 1u;
+    return EMOE_OK;
+}
+
+emoe_status_t emoe_cuda_stream_wait_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+) {
+    if (!ctx || stream_id >= ctx->num_streams || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    if (!ctx->sync_event_recorded[sync_event_id]) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    return EMOE_OK;
+}
+
+emoe_status_t emoe_cuda_sync_event_query(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t sync_event_id,
+    uint32_t *ready_out
+) {
+    if (!ctx || !ready_out || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    if (!ctx->sync_event_recorded[sync_event_id]) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    *ready_out = 1u;
     return EMOE_OK;
 }
 

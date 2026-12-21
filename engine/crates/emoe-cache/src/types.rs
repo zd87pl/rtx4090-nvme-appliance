@@ -83,3 +83,39 @@ impl Default for CacheConfig {
         }
     }
 }
+
+/// Optional MFlashKV cross-layer & hysteresis policy tuning kept separate from [`CacheConfig`]
+/// to preserve full struct-literal backward compatibility.
+#[derive(Debug, Clone)]
+pub struct CachePolicyTuning {
+    /// Decayed-frequency threshold below which a pinned VRAM expert unpins.
+    /// `None` preserves the legacy threshold (`CacheConfig::pin_min_hits as f64`).
+    /// Setting this below `pin_min_hits` (e.g., `1.5` for `pin_min_hits = 3`) adds hysteresis.
+    pub unpin_threshold: Option<f64>,
+    /// Soft cross-layer tail-stall eviction bias (`0.0` disables bias and uses strict LRU).
+    /// Values `> 0.0` shield unpinned experts belonging to layers experiencing above-average
+    /// recent miss spikes from eviction in favor of healthier layers.
+    pub tail_stall_bias: f64,
+    /// Exponential decay applied to recent per-layer miss/request windows on each decay epoch.
+    pub tail_stall_window_decay: f64,
+    /// Minimum recent requests observed in a layer before tail-stall bias can trigger for it.
+    pub tail_stall_min_layer_requests: f64,
+    /// Maximum oldest unpinned VRAM candidates inspected when applying soft tail-stall bias.
+    pub tail_stall_sample_k: usize,
+    /// Whether `prefetch_nvme_to_ram` promotes an already-buffered probationary RAM entry to
+    /// `Protected`. Defaults to `false` so speculative prefetches cannot evict true warm experts.
+    pub speculative_prefetch_promotes_protected: bool,
+}
+
+impl Default for CachePolicyTuning {
+    fn default() -> Self {
+        Self {
+            unpin_threshold: None,
+            tail_stall_bias: 0.0,
+            tail_stall_window_decay: 0.5,
+            tail_stall_min_layer_requests: 4.0,
+            tail_stall_sample_k: 16,
+            speculative_prefetch_promotes_protected: false,
+        }
+    }
+}

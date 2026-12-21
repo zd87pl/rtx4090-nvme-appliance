@@ -114,6 +114,29 @@ emoe_status_t emoe_cuda_event_elapsed_ms(
 
 emoe_status_t emoe_cuda_stream_sync(emoe_cuda_ctx_t *ctx, uint32_t stream_id);
 
+/*
+ * Dedicated sync-only event API backed by partitioned cudaEventDisableTiming slots.
+ * Keeps timing event slots (emoe_cuda_record_event / emoe_cuda_event_elapsed_ms) untouched.
+ */
+emoe_status_t emoe_cuda_record_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+);
+
+emoe_status_t emoe_cuda_stream_wait_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+);
+
+/* Sets *ready_out to 1 if completed, 0 if still pending (non-polling cudaEventQuery). */
+emoe_status_t emoe_cuda_sync_event_query(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t sync_event_id,
+    uint32_t *ready_out
+);
+
 emoe_status_t emoe_cuda_moe_gemv_q4_0(
     emoe_cuda_ctx_t *ctx,
     uint32_t stream_id,

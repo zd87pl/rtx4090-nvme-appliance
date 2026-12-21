@@ -176,6 +176,70 @@ impl EmoeReader {
         self.index.get(&(layer, expert)).map(|&i| &self.slabs[i])
     }
 
+    /// Validate that a slab entry satisfies strict 4 KiB (and header alignment) requirements
+    /// for zero-amplification `O_DIRECT` reads.
+    pub fn validate_direct_io_slab(&self, entry: &SlabEntry) -> Result<(), FormatError> {
+        let align = self.header.alignment.max(crate::header::DEFAULT_ALIGNMENT);
+        if !is_aligned(entry.file_offset, align) {
+            return Err(FormatError::AlignmentError(format!(
+                "slab L{} E{} file_offset {} not aligned to {align}",
+                entry.layer_id, entry.expert_id, entry.file_offset
+            )));
+        }
+        if !is_aligned(entry.padded_bytes, align) {
+            return Err(FormatError::AlignmentError(format!(
+                "slab L{} E{} padded_bytes {} not aligned to {align}",
+                entry.layer_id, entry.expert_id, entry.padded_bytes
+            )));
+        }
+        if entry.payload_bytes > entry.padded_bytes {
+            return Err(FormatError::InvalidSlabTable(format!(
+                "slab L{} E{} payload_bytes {} exceeds padded_bytes {}",
+                entry.layer_id, entry.expert_id, entry.payload_bytes, entry.padded_bytes
+            )));
+        }
+        let end = entry
+            .file_offset
+            .checked_add(entry.padded_bytes)
+            .ok_or_else(|| FormatError::InvalidSlabTable("slab end overflow".into()))?;
+        if end > self.header.total_file_bytes {
+            return Err(FormatError::InvalidSlabTable(format!(
+                "slab L{} E{} extends past EOF ({end} > {})",
+                entry.layer_id, entry.expert_id, self.header.total_file_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Read a slab with strict 4 KiB direct-I/O alignment checks on offset, length, and `buf`.
+    pub fn read_slab_direct_aligned(
+        &self,
+        layer: u32,
+        expert: u32,
+        buf: &mut [u8],
+    ) -> Result<usize, FormatError> {
+        let entry = self.slab(layer, expert).ok_or_else(|| {
+            FormatError::InvalidSlabTable(format!("missing slab L{layer} E{expert}"))
+        })?;
+        self.validate_direct_io_slab(entry)?;
+        let align = self.header.alignment.max(crate::header::DEFAULT_ALIGNMENT);
+        let to_read = entry.padded_bytes as usize;
+        if buf.len() < to_read {
+            return Err(FormatError::AlignmentError(format!(
+                "direct I/O buffer too small for L{layer} E{expert}: {} < {to_read}",
+                buf.len()
+            )));
+        }
+        if !is_aligned(buf.as_ptr() as u64, align) {
+            return Err(FormatError::AlignmentError(format!(
+                "direct I/O buffer pointer {:p} not aligned to {align}",
+                buf.as_ptr()
+            )));
+        }
+        read_exact_at(&self.file, entry.file_offset, &mut buf[..to_read])?;
+        Ok(to_read)
+    }
+
     /// Read a slab's aligned padded bytes (or payload bytes if `buf.len() == payload_bytes`)
     /// into `buf`, returning bytes read.
     pub fn read_slab_into(

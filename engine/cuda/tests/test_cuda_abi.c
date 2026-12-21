@@ -77,6 +77,14 @@ int main(void) {
     assert(emoe_cuda_event_elapsed_ms(ctx, 0u, 1u, &elapsed_ms) == EMOE_OK);
     assert(elapsed_ms >= 0.0f);
 
+    /* Partitioned sync-only event API must not collide with timing events. */
+    uint32_t sync_ready = 0u;
+    assert(emoe_cuda_sync_event_query(ctx, 0u, &sync_ready) == EMOE_ERR_INVALID_ARG);
+    assert(emoe_cuda_record_sync_event(ctx, 0u, 0u) == EMOE_OK);
+    assert(emoe_cuda_stream_wait_sync_event(ctx, 1u, 0u) == EMOE_OK);
+    assert(emoe_cuda_sync_event_query(ctx, 0u, &sync_ready) == EMOE_OK);
+    assert(sync_ready == 1u);
+
     uint8_t verify[1024];
     memset(verify, 0, sizeof(verify));
     assert(emoe_cuda_memcpy_d2h_async(ctx, 0u, verify, d_buf, 1024u) == EMOE_OK);

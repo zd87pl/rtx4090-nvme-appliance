@@ -6,13 +6,16 @@ use std::path::Path;
 
 use crate::checksum::{crc32c, Sha256Hasher};
 use crate::header::{
-    EmoeHeader, EmoeHeaderConfig, EMOE_HEADER_SIZE, EMOE_VERSION, FILE_SHA256_OFFSET,
-    FLAG_HAS_FILE_SHA256, FLAG_HAS_ROUTER_STATS, FLAG_SLAB_CRC32C,
+    EmoeHeader, EmoeHeaderConfig, DEFAULT_ALIGNMENT, EMOE_HEADER_SIZE, EMOE_VERSION,
+    FILE_SHA256_OFFSET, FLAG_HAS_FILE_SHA256, FLAG_HAS_ROUTER_STATS, FLAG_SLAB_CRC32C,
 };
-use crate::slab::{align_up, SlabEntry, TransitionPrior, SLAB_ENTRY_BYTES, TRANSITION_PRIOR_BYTES};
+use crate::slab::{
+    align_up, is_aligned, SlabEntry, TransitionPrior, SLAB_ENTRY_BYTES, TRANSITION_PRIOR_BYTES,
+};
 use crate::FormatError;
 
 const COPY_CHUNK: usize = 1024 * 1024;
+const ZERO_PAD_BUF_CAP: usize = 64 * 1024;
 
 pub struct EmoeWriter {
     file: File,
@@ -23,6 +26,7 @@ pub struct EmoeWriter {
     reserved_router_bytes: u64,
     data_section_offset: u64,
     cursor: u64,
+    zero_pad_buf: Vec<u8>,
     slabs: Vec<SlabEntry>,
     router_priors: Vec<TransitionPrior>,
 }
@@ -30,9 +34,10 @@ pub struct EmoeWriter {
 impl EmoeWriter {
     pub fn create<P: AsRef<Path>>(path: P, cfg: EmoeHeaderConfig) -> Result<Self, FormatError> {
         let align = cfg.alignment;
-        if align == 0 || !align.is_power_of_two() || align < EMOE_HEADER_SIZE as u64 {
+        let min_align = DEFAULT_ALIGNMENT.max(EMOE_HEADER_SIZE as u64);
+        if align == 0 || !align.is_power_of_two() || align < min_align {
             return Err(FormatError::AlignmentError(format!(
-                "alignment must be a power of two >= {EMOE_HEADER_SIZE}, got {align}"
+                "alignment must be a power of two >= {min_align}, got {align}"
             )));
         }
 
@@ -51,6 +56,11 @@ impl EmoeWriter {
             0
         };
         let data_section_offset = reserved_router_offset + reserved_router_bytes;
+        if !is_aligned(data_section_offset, align) {
+            return Err(FormatError::AlignmentError(format!(
+                "data_section_offset {data_section_offset} not aligned to {align}"
+            )));
+        }
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -63,6 +73,7 @@ impl EmoeWriter {
         file.set_len(data_section_offset)?;
         file.seek(SeekFrom::Start(data_section_offset))?;
 
+        let zero_buf_len = (align as usize).min(ZERO_PAD_BUF_CAP);
         Ok(Self {
             file,
             cfg,
@@ -72,6 +83,7 @@ impl EmoeWriter {
             reserved_router_bytes,
             data_section_offset,
             cursor: data_section_offset,
+            zero_pad_buf: vec![0u8; zero_buf_len],
             slabs: Vec::with_capacity(max_slabs as usize),
             router_priors: Vec::new(),
         })
@@ -87,7 +99,12 @@ impl EmoeWriter {
         payload: &[u8],
     ) -> Result<SlabEntry, FormatError> {
         let align = self.cfg.alignment;
-        debug_assert_eq!(self.cursor % align, 0);
+        if !is_aligned(self.cursor, align) {
+            return Err(FormatError::AlignmentError(format!(
+                "writer cursor {} not aligned to {align}",
+                self.cursor
+            )));
+        }
 
         let payload_bytes = payload.len() as u64;
         let padded_bytes = align_up(payload_bytes, align);
@@ -111,9 +128,11 @@ impl EmoeWriter {
         };
 
         self.file.write_all(payload)?;
-        if pad_len > 0 {
-            let zeros = vec![0u8; pad_len];
-            self.file.write_all(&zeros)?;
+        let mut remaining_pad = pad_len;
+        while remaining_pad > 0 {
+            let chunk = remaining_pad.min(self.zero_pad_buf.len());
+            self.file.write_all(&self.zero_pad_buf[..chunk])?;
+            remaining_pad -= chunk;
         }
 
         self.cursor += padded_bytes;

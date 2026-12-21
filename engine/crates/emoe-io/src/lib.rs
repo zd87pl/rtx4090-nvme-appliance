@@ -9,12 +9,16 @@ pub mod posix;
 pub mod staging;
 
 pub use aligned::{AlignedBuf, PAGE_ALIGN};
-pub use backend::{IoBackend, IoCompletion, IoError, IoRequest};
+pub use backend::{
+    drain_wave_nonblocking, wait_wave_completions, IoBackend, IoCompletion, IoError, IoRequest,
+};
 pub use gpu::{GpuTransferBackend, SimulatedGpuTransfer, TransferStats, TransferTicket};
 pub use linux_direct::{o_direct_flag_for_arch, LinuxDirectIoBackend, LINUX_O_DIRECT};
 pub use linux_uring::{uring_abi, LinuxIoUringBackend};
 pub use posix::PosixPreadBackend;
-pub use staging::{SlotState, StagingRing, StagingStats, DEFAULT_STAGING_TOTAL_BYTES};
+pub use staging::{
+    SlotState, StagingRing, StagingStats, DEFAULT_MIN_SLOT_BYTES, DEFAULT_STAGING_TOTAL_BYTES,
+};
 
 #[cfg(test)]
 mod tests {
@@ -55,6 +59,10 @@ mod tests {
         assert_eq!(size_of::<IoUringParams>(), 120);
         assert_eq!(size_of::<IoUringSqe>(), 64);
         assert_eq!(size_of::<IoUringCqe>(), 16);
+        assert_eq!(size_of::<KernelTimespec>(), 16);
+        assert_eq!(size_of::<IoUringGeteventsArg>(), 24);
+        assert_eq!(offset_of!(IoUringGeteventsArg, ts), 16);
+        assert_eq!(offset_of!(IoCqringOffsets, overflow), 16);
 
         assert_eq!(offset_of!(IoUringSqe, off), 8);
         assert_eq!(offset_of!(IoUringSqe, addr), 16);
@@ -167,5 +175,131 @@ mod tests {
         let st = ring.stats();
         assert_eq!(st.current_in_use, 0);
         assert_eq!(st.backpressure_stalls, 1);
+    }
+
+    #[test]
+    fn split_issue_finish_and_full_queue_depth_no_double_counting() {
+        let p = tmp_path("split-wave.emoe");
+        let cfg = SyntheticModelConfig {
+            num_layers: 2,
+            num_experts_per_layer: 4,
+            slab_bytes_override: Some(4096),
+            ..SyntheticModelConfig::default()
+        };
+        generate_synthetic_emoe(&p, &cfg).expect("gen");
+        let reader = EmoeReader::open(&p).expect("open");
+        // Request queue_depth = 8 with 1 worker; old double-counting rejected at 4!
+        let backend = PosixPreadBackend::open(&p, 1, 8, false).expect("backend");
+        let mut bufs: Vec<AlignedBuf> = (0..8)
+            .map(|_| AlignedBuf::new_page_aligned(4096, false).expect("buf"))
+            .collect();
+
+        for (i, buf) in bufs.iter_mut().enumerate() {
+            let slab = &reader.slabs()[i % reader.slabs().len()];
+            let req = IoRequest {
+                req_id: i as u64 + 1,
+                slab_offset: slab.file_offset,
+                read_len: slab.padded_bytes as usize,
+                slot_idx: i,
+                verify_crc32c: Some((slab.crc32c, slab.payload_bytes as usize)),
+            };
+            assert!(req.is_page_aligned());
+            unsafe {
+                backend
+                    .queue_read(req, buf.as_mut_ptr(), buf.len())
+                    .expect("queue_read must accept full queue_depth=8");
+            }
+        }
+        assert_eq!(backend.pending_count(), 8);
+        let extra = IoRequest {
+            req_id: 99,
+            slab_offset: 0,
+            read_len: 4096,
+            slot_idx: 0,
+            verify_crc32c: None,
+        };
+        assert!(matches!(
+            unsafe { backend.queue_read(extra, bufs[0].as_mut_ptr(), bufs[0].len()) },
+            Err(IoError::QueueFull)
+        ));
+
+        let submitted = backend.flush_submit().expect("flush_submit");
+        assert_eq!(submitted, 8);
+        let mut out = Vec::new();
+        let got = wait_wave_completions(&backend, 8, Duration::from_secs(5), &mut out)
+            .expect("wait wave");
+        assert_eq!(got, 8);
+        assert_eq!(out.len(), 8);
+        for c in out {
+            assert!(c.result.is_ok(), "unexpected error: {:?}", c.result);
+            assert_eq!(c.bytes_read, 4096);
+        }
+        assert_eq!(backend.pending_count(), 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn staging_ring_releases_lock_before_upload_closure_and_guards_slot_size() {
+        let ring = StagingRing::default_64mib(64, false).expect("ring");
+        assert!(
+            ring.slot_bytes() >= DEFAULT_MIN_SLOT_BYTES,
+            "slot_bytes shrank to {}",
+            ring.slot_bytes()
+        );
+        assert_eq!(ring.slot_count(), 16);
+
+        let custom = StagingRing::with_min_slot_bytes(16 * 1024 * 1024, 32, 4 * 1024 * 1024, false)
+            .expect("custom");
+        assert_eq!(custom.slot_count(), 4);
+        assert_eq!(custom.slot_bytes(), 4 * 1024 * 1024);
+
+        let (slot_idx, _req_id) = ring.try_acquire_for_read().expect("acq");
+        ring.mark_read_complete(slot_idx, 4096).expect("mark");
+        // Calling ring.stats() and ring.slot_state() inside begin_h2d_upload would deadlock
+        // if the mutex were still held across the DMA submission closure.
+        let observed = ring
+            .begin_h2d_upload(slot_idx, |data| {
+                assert_eq!(data.len(), 4096);
+                let st = ring.slot_state(slot_idx);
+                let stats = ring.stats();
+                (st, stats.current_in_use)
+            })
+            .expect("upload");
+        assert_eq!(observed.0, Some(SlotState::UploadingH2D));
+        assert_eq!(observed.1, 1);
+        ring.release_slot(slot_idx);
+    }
+
+    #[test]
+    fn page_alignment_assertions_reject_unaligned_direct_io() {
+        let mut buf = AlignedBuf::new_page_aligned(4096, false).expect("buf");
+        assert!(buf.validate_page_aligned().is_ok());
+
+        let good = IoRequest {
+            req_id: 1,
+            slab_offset: 8192,
+            read_len: 4096,
+            slot_idx: 0,
+            verify_crc32c: None,
+        };
+        assert!(good.is_page_aligned());
+        assert!(good.validate_direct_io(buf.as_ptr()).is_ok());
+
+        let bad_off = IoRequest {
+            slab_offset: 4097,
+            ..good
+        };
+        assert!(!bad_off.is_page_aligned());
+        assert!(bad_off.validate_direct_io(buf.as_ptr()).is_err());
+
+        let bad_len = IoRequest {
+            read_len: 4095,
+            ..good
+        };
+        assert!(!bad_len.is_page_aligned());
+        assert!(bad_len.validate_direct_io(buf.as_ptr()).is_err());
+
+        let unaligned_ptr = unsafe { buf.as_mut_ptr().add(16) };
+        assert!(good.validate_direct_io(unaligned_ptr).is_err());
     }
 }
