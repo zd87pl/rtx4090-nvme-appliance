@@ -9,6 +9,7 @@ User=emoe
 Group=emoe
 SupplementaryGroups=video render
 EnvironmentFile=-/etc/emoe/models.env
+Environment=CUDA_CACHE_PATH=/var/lib/emoe-appliance/cuda-cache
 ExecStart=/opt/emoe/bin/llama-swap -config /etc/emoe/llama-swap.yaml -listen 127.0.0.1:8080
 # Clean process-group teardown so child CUDA backends always release VRAM on stop/swap.
 KillMode=control-group

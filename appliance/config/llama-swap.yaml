@@ -1,6 +1,12 @@
-# llama-swap configuration for the RTX 4090 (24 GB) + 128 GB RAM + 2 TB NVMe appliance.
+# Dual-mode llama-swap configuration for the RTX 4090 (24 GB) + 128 GB RAM + 2 TB NVMe appliance.
 # Served privately via `tailscale serve --bg --https=443 http://127.0.0.1:8080`.
 # Every model shares the `exclusive_gpu` group so VRAM is fully drained before switching.
+#
+# Budgets written as @EMOE_*@ are safely expanded by /opt/emoe/bin/launch-backend.sh from
+# /etc/emoe/models.env (no shell eval).
+#
+#   Mode A — Fast VRAM-resident daily drivers (low latency + 100K+ long-context KV)
+#   Mode B — 3-tier VRAM/RAM/NVMe MoE streaming (552B–1T class)
 
 healthCheckTimeout: 300
 logLevel: info
@@ -11,18 +17,25 @@ groups:
     swap: true
     exclusive: true
     members:
+      # Mode A: VRAM-resident daily drivers
       - qwen3.8-27b-megakernel
       - qwen4-35b-a3b
+      - qwen4-35b-a3b-128k
+      # Mode B: 3-tier NVMe MoE streaming
       - deepseek-v4.1-flash-552b
       - deepseek-v4.1-flash-llamacpp
       - glm-5.2-744b-colibri
       - kimi-1t-moe
 
 models:
+  # ---------------------------------------------------------------------------
+  # Mode A: Fast VRAM-resident daily drivers
+  # ---------------------------------------------------------------------------
+
   # Daily driver #1: 24 GB VRAM-resident Qwen3.8-27B CUDA megakernel (sm_89).
   qwen3.8-27b-megakernel:
     name: "Qwen3.8-27B CUDA Megakernel (open-jet, sm_89)"
-    description: "Fast 24 GB VRAM-resident daily driver compiled for Ada Lovelace sm_89."
+    description: "Mode A: Fast 24 GB VRAM-resident daily driver compiled for Ada Lovelace sm_89."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 1800
     checkEndpoint: "/health"
@@ -30,9 +43,10 @@ models:
       /opt/emoe/bin/launch-backend.sh
       --engine open-jet
       --binary /opt/emoe/bin/open-jet-server
+      --probe-engine-flags
       --wait-vram-mib 512
       --
-      --model /models/qwen3.8-27b/model.safetensors
+      --model @EMOE_MODELS_DIR@/qwen3.8-27b/model.safetensors
       --host 127.0.0.1
       --port ${PORT}
       --ctx-size 32768
@@ -41,7 +55,7 @@ models:
   # Daily driver #2: Fast MoE via stock llama.cpp with built-in MoE expert cache.
   qwen4-35b-a3b:
     name: "Qwen4-35B-A3B (llama.cpp --moe-cache-fit)"
-    description: "Low-latency daily-driver MoE using llama.cpp automatic VRAM/RAM expert cache fitting."
+    description: "Mode A: Low-latency daily-driver MoE using llama.cpp automatic VRAM/RAM expert cache fitting."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 1800
     checkEndpoint: "/health"
@@ -50,9 +64,10 @@ models:
       --engine llama.cpp
       --binary /opt/emoe/bin/llama-server
       --probe-moe-cache-fit
+      --probe-engine-flags
       --wait-vram-mib 512
       --
-      -m /models/qwen4-35b-a3b/qwen4-35b-a3b-Q4_K_M.gguf
+      -m @EMOE_MODELS_DIR@/qwen4-35b-a3b/qwen4-35b-a3b-Q4_K_M.gguf
       --host 127.0.0.1
       --port ${PORT}
       -ngl 99
@@ -60,10 +75,39 @@ models:
       -c 32768
       -fa on
 
+  # Daily driver #3: 100K+ long-context agent profile with quantized Q8_0 KV cache.
+  qwen4-35b-a3b-128k:
+    name: "Qwen4-35B-A3B 128K Long-Context (llama.cpp -ctk q8_0 -ctv q8_0)"
+    description: "Mode A: 100K+ long-context profile with flash-attn and q8_0 K/V cache quantization."
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 1800
+    checkEndpoint: "/health"
+    cmd: >-
+      /opt/emoe/bin/launch-backend.sh
+      --engine llama.cpp
+      --binary /opt/emoe/bin/llama-server
+      --probe-moe-cache-fit
+      --probe-engine-flags
+      --wait-vram-mib 512
+      --
+      -m @EMOE_MODELS_DIR@/qwen4-35b-a3b/qwen4-35b-a3b-Q4_K_M.gguf
+      --host 127.0.0.1
+      --port ${PORT}
+      -ngl 99
+      --moe-cache-fit
+      -c @EMOE_LONG_CTX_SIZE@
+      -fa on
+      -ctk @EMOE_LONG_CTX_KV_TYPE@
+      -ctv @EMOE_LONG_CTX_KV_TYPE@
+
+  # ---------------------------------------------------------------------------
+  # Mode B: 3-tier NVMe MoE streaming profiles (VRAM + 128 GB RAM + NVMe)
+  # ---------------------------------------------------------------------------
+
   # Frontier 3-tier MoE #1: DeepSeek-V4.1-Flash (552B total, 16B active) via Xolotl.
   deepseek-v4.1-flash-552b:
     name: "DeepSeek-V4.1-Flash 552B (Xolotl 3-tier MoE)"
-    description: "Strata-derived 3-tier VRAM/RAM/NVMe MoE engine for 552B / 16B active inference."
+    description: "Mode B: Strata-derived 3-tier VRAM/RAM/NVMe MoE engine for 552B / 16B active inference."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 900
     checkEndpoint: "/health"
@@ -75,20 +119,21 @@ models:
       --engine xolotl
       --binary /opt/emoe/bin/xolotl-server
       --enable-direct-io
+      --probe-engine-flags
       --wait-vram-mib 256
       --wait-timeout-s 45
       --
-      -m /models/deepseek-v4.1-flash/deepseek-v4.1-flash-IQ2_XXS.gguf
+      -m @EMOE_MODELS_DIR@/deepseek-v4.1-flash/deepseek-v4.1-flash-IQ2_XXS.gguf
       --host 127.0.0.1
       --port ${PORT}
       -lm dio
       -c 16384
-      --threads 12
+      --threads @EMOE_THREADS@
 
   # Frontier 3-tier MoE baseline: DeepSeek-V4.1-Flash on stock llama.cpp (-lm dio).
   deepseek-v4.1-flash-llamacpp:
     name: "DeepSeek-V4.1-Flash 552B (llama.cpp --moe-cache-fit -lm dio)"
-    description: "Stock llama.cpp baseline with direct I/O MoE expert streaming from NVMe."
+    description: "Mode B: Stock llama.cpp baseline with direct I/O MoE expert streaming from NVMe."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 900
     checkEndpoint: "/health"
@@ -100,21 +145,22 @@ models:
       --binary /opt/emoe/bin/llama-server
       --probe-moe-cache-fit
       --enable-direct-io
+      --probe-engine-flags
       --wait-vram-mib 256
       --wait-timeout-s 45
       --
-      -m /models/deepseek-v4.1-flash/deepseek-v4.1-flash-IQ2_XXS.gguf
+      -m @EMOE_MODELS_DIR@/deepseek-v4.1-flash/deepseek-v4.1-flash-IQ2_XXS.gguf
       --host 127.0.0.1
       --port ${PORT}
       --moe-cache-fit
       -lm dio
       -c 16384
-      --threads 12
+      --threads @EMOE_THREADS@
 
   # Frontier 3-tier MoE #2: GLM-5.2 (744B) via colibri (O_DIRECT + lookahead prefetch).
   glm-5.2-744b-colibri:
     name: "GLM-5.2 744B (colibri O_DIRECT + lookahead)"
-    description: "3-tier VRAM/RAM/NVMe engine with O_DIRECT slab reads and next-layer lookahead prefetch."
+    description: "Mode B: 3-tier VRAM/RAM/NVMe engine with O_DIRECT slab reads and next-layer lookahead prefetch."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 900
     checkEndpoint: "/health"
@@ -124,21 +170,23 @@ models:
       /opt/emoe/bin/launch-backend.sh
       --engine colibri
       --binary /opt/emoe/bin/colibri-server
+      --enable-direct-io
+      --probe-engine-flags
       --wait-vram-mib 256
       --wait-timeout-s 45
       --
-      --model /models/glm-5.2-744b/model.colibri
+      --model @EMOE_MODELS_DIR@/glm-5.2-744b/model.colibri
       --host 127.0.0.1
       --port ${PORT}
       --direct-io
       --lookahead-prefetch
-      --ram-budget-gb 104
-      --vram-budget-gb 21
+      --ram-budget-gb @EMOE_RAM_BUDGET_GIB@
+      --vram-budget-gb @EMOE_VRAM_BUDGET_GIB@
 
   # Frontier 3-tier MoE #3: Kimi-class ~1T parameter MoE template.
   kimi-1t-moe:
     name: "Kimi ~1T MoE (colibri 3-tier template)"
-    description: "Template for ~1T-class sparse MoE models backed by 2 TB NVMe (dual-NVMe RAID0 recommended)."
+    description: "Mode B: Template for ~1T-class sparse MoE models backed by 2 TB NVMe (dual-NVMe RAID0 recommended)."
     proxy: "http://127.0.0.1:${PORT}"
     ttl: 900
     checkEndpoint: "/health"
@@ -148,13 +196,15 @@ models:
       /opt/emoe/bin/launch-backend.sh
       --engine colibri
       --binary /opt/emoe/bin/colibri-server
+      --enable-direct-io
+      --probe-engine-flags
       --wait-vram-mib 256
       --wait-timeout-s 60
       --
-      --model /models/kimi-1t-moe/model.colibri
+      --model @EMOE_MODELS_DIR@/kimi-1t-moe/model.colibri
       --host 127.0.0.1
       --port ${PORT}
       --direct-io
       --lookahead-prefetch
-      --ram-budget-gb 108
-      --vram-budget-gb 21
+      --ram-budget-gb @EMOE_RAM_BUDGET_MAX_GIB@
+      --vram-budget-gb @EMOE_VRAM_BUDGET_GIB@

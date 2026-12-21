@@ -39,6 +39,7 @@ class TrialResult:
     nvme_throughput_mb_s: float
     speculative_speedup: float
     source: str
+    nvme_bytes_per_s: float | None = None
 
 
 def default_targets() -> list[BackendTarget]:
@@ -185,6 +186,7 @@ def run_http_sse_trial(
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     req = urllib.request.Request(
         url,
@@ -281,19 +283,52 @@ def parse_emoe_sim_json(
     nvme_hit = _clamp_ratio(
         _lookup_float(data, ("nvme_hit_ratio",), ("cache", "nvme_miss_rate"), ("cache", "nvme_hit_ratio"))
     )
-    nvme_mb_s = max(
-        0.0,
-        _lookup_float(
-            data,
-            ("nvme_throughput_mb_s",),
-            ("io", "nvme_throughput_mb_s"),
-            ("cache", "nvme_mb_per_s"),
-            default=0.0,
-        ),
+    # Prefer explicit byte-exact / decimal MB/s fields when emitted; stay backward
+    # compatible with legacy `nvme_throughput_mb_s` (which older `emoe sim` emitted as MiB/s).
+    nvme_bytes_per_s: float | None = None
+    explicit_bps = _lookup_float(
+        data,
+        ("nvme_bytes_per_s",),
+        ("bytes_per_s",),
+        ("io", "nvme_bytes_per_s"),
+        ("io", "bytes_per_s"),
+        default=-1.0,
     )
-    if nvme_mb_s == 0.0:
-        nvme_gb_s = _lookup_float(data, ("nvme_gbps",), ("io", "nvme_gb_s"), default=0.0)
-        nvme_mb_s = nvme_gb_s * 1000.0
+    explicit_mb_decimal = _lookup_float(
+        data,
+        ("nvme_throughput_mb_s_decimal",),
+        ("io", "nvme_throughput_mb_s_decimal"),
+        default=-1.0,
+    )
+    explicit_mib = _lookup_float(
+        data,
+        ("nvme_throughput_mib_s",),
+        ("io", "nvme_throughput_mib_s"),
+        default=-1.0,
+    )
+    if explicit_bps >= 0.0:
+        nvme_bytes_per_s = explicit_bps
+        nvme_mb_s = explicit_bps / 1_000_000.0
+    elif explicit_mb_decimal >= 0.0:
+        nvme_mb_s = explicit_mb_decimal
+        nvme_bytes_per_s = explicit_mb_decimal * 1_000_000.0
+    elif explicit_mib >= 0.0:
+        nvme_bytes_per_s = explicit_mib * 1_048_576.0
+        nvme_mb_s = nvme_bytes_per_s / 1_000_000.0
+    else:
+        nvme_mb_s = max(
+            0.0,
+            _lookup_float(
+                data,
+                ("nvme_throughput_mb_s",),
+                ("io", "nvme_throughput_mb_s"),
+                ("cache", "nvme_mb_per_s"),
+                default=0.0,
+            ),
+        )
+        if nvme_mb_s == 0.0:
+            nvme_gb_s = _lookup_float(data, ("nvme_gbps",), ("io", "nvme_gb_s"), default=0.0)
+            nvme_mb_s = nvme_gb_s * 1000.0
 
     spec_speedup = max(
         0.0,
@@ -322,6 +357,7 @@ def parse_emoe_sim_json(
         nvme_throughput_mb_s=nvme_mb_s,
         speculative_speedup=spec_speedup,
         source="emoe-sim",
+        nvme_bytes_per_s=nvme_bytes_per_s,
     )
 
 

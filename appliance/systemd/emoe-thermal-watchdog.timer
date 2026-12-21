@@ -1,0 +1,11 @@
+[Unit]
+Description=Run RTX 4090 Thermal Watchdog every 10 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=emoe-thermal-watchdog.service
+
+[Install]
+WantedBy=timers.target

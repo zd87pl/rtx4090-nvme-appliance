@@ -147,14 +147,23 @@ check_gpu() {
     fi
 
     if is_linux; then
-        local link_gen="" link_width=""
+        local link_gen="" link_width="" max_gen="" max_width=""
         link_gen="$(nvidia-smi --query-gpu=pcie.link.gen.current --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -cd '0-9' || true)"
         link_width="$(nvidia-smi --query-gpu=pcie.link.width.current --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -cd '0-9' || true)"
+        max_gen="$(nvidia-smi --query-gpu=pcie.link.gen.max --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -cd '0-9' || true)"
+        max_width="$(nvidia-smi --query-gpu=pcie.link.width.max --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -cd '0-9' || true)"
+        if [[ -n "${max_gen}" && -n "${max_width}" ]]; then
+            if (( max_gen >= 4 && max_width >= 16 )); then
+                record_pass "PCIe link max: Gen${max_gen} x${max_width} (~25 GB/s H2D capable)"
+            else
+                record_warn "PCIe link max: Gen${max_gen} x${max_width} (expected Gen4 x16; check BIOS slot speed/riser)"
+            fi
+        fi
         if [[ -n "${link_gen}" && -n "${link_width}" ]]; then
             if (( link_gen >= 4 && link_width >= 16 )); then
-                record_pass "PCIe link: Gen${link_gen} x${link_width} (~25 GB/s H2D capable)"
+                record_pass "PCIe link current: Gen${link_gen} x${link_width}"
             else
-                record_warn "PCIe link: Gen${link_gen} x${link_width} (note: idle GPUs may downshift Gen; verify under load)"
+                record_warn "PCIe link current: Gen${link_gen} x${link_width} (note: idle GPUs may downshift Gen; verify under load)"
             fi
         fi
     fi
@@ -221,6 +230,26 @@ check_storage() {
             if [[ -n "${fs_type}" ]]; then
                 log_info "Filesystem backing ${target_path}: ${fs_type}"
             fi
+            if [[ "${fs_type}" == "btrfs" && -d "${MODELS_DIR}" ]]; then
+                if have_cmd lsattr; then
+                    local attrs=""
+                    attrs="$(lsattr -d "${MODELS_DIR}" 2>/dev/null | awk '{print $1}' || true)"
+                    if [[ "${attrs}" == *C* ]]; then
+                        record_pass "btrfs No_COW (+C) set on ${MODELS_DIR}"
+                    else
+                        record_warn "btrfs No_COW (+C) NOT set on ${MODELS_DIR} (run 02-storage-io.sh before downloading models)"
+                    fi
+                fi
+                if have_cmd btrfs; then
+                    local comp=""
+                    comp="$(btrfs property get "${MODELS_DIR}" compression 2>/dev/null || true)"
+                    if [[ -n "${comp}" && "${comp}" != *"none"* && "${comp}" == *"compression="* ]]; then
+                        record_warn "btrfs compression active on ${MODELS_DIR} (${comp}); disables O_DIRECT efficiency"
+                    elif [[ -n "${comp}" ]]; then
+                        record_pass "btrfs compression disabled on ${MODELS_DIR} (${comp})"
+                    fi
+                fi
+            fi
         fi
     elif is_macos && have_cmd df; then
         local avail_kib avail_gb
@@ -256,6 +285,34 @@ check_tailscale() {
     fi
 }
 
+check_kernel_runtime_limits() {
+    if ! is_linux; then
+        log_info "Skipping kernel.io_uring_disabled and ulimit -l checks on $(uname -s)"
+        return 0
+    fi
+    local uring_disabled=""
+    if [[ -r /proc/sys/kernel/io_uring_disabled ]]; then
+        uring_disabled="$(tr -cd '0-9' < /proc/sys/kernel/io_uring_disabled || true)"
+    elif have_cmd sysctl; then
+        uring_disabled="$(sysctl -n kernel.io_uring_disabled 2>/dev/null | tr -cd '0-9' || true)"
+    fi
+    if [[ "${uring_disabled}" == "0" ]]; then
+        record_pass "kernel.io_uring_disabled=0 (io_uring enabled)"
+    elif [[ -n "${uring_disabled}" ]]; then
+        record_fail "kernel.io_uring_disabled=${uring_disabled} (must be 0 for io_uring; run 02-storage-io.sh)"
+    else
+        record_warn "kernel.io_uring_disabled unreadable (verify kernel supports io_uring)"
+    fi
+
+    local memlock_lim=""
+    memlock_lim="$(ulimit -l 2>/dev/null || true)"
+    if [[ "${memlock_lim}" == "unlimited" ]]; then
+        record_pass "ulimit -l (memlock): unlimited"
+    else
+        record_warn "ulimit -l (memlock): ${memlock_lim:-unknown} (systemd units set LimitMEMLOCK=infinity; re-login after 99-emoe-limits.conf)"
+    fi
+}
+
 check_toolchains() {
     local tool
     for tool in python3 git bash; do
@@ -272,6 +329,29 @@ check_toolchains() {
             log_info "Optional/build tool absent: ${tool}"
         fi
     done
+
+    # Arch Linux installs CUDA under /opt/cuda rather than /usr/local/cuda.
+    local arch_nvcc="/opt/cuda/bin/nvcc"
+    local arch_lib64="/opt/cuda/lib64"
+    if [[ -x "${arch_nvcc}" ]]; then
+        record_pass "Arch CUDA compiler present: ${arch_nvcc}"
+    elif is_linux; then
+        record_warn "Arch CUDA compiler absent at ${arch_nvcc} (install 'cuda' package before building sm_89 engines)"
+    else
+        log_info "Arch CUDA compiler path ${arch_nvcc} not expected on $(uname -s)"
+    fi
+    if [[ -d "${arch_lib64}" ]]; then
+        record_pass "Arch CUDA runtime libs present: ${arch_lib64}"
+    elif is_linux; then
+        record_warn "Arch CUDA lib64 absent at ${arch_lib64} (verify CUDA_PATH / /opt/cuda/lib64)"
+    fi
+    if [[ -n "${CUDA_PATH:-}" ]]; then
+        log_info "CUDA_PATH=${CUDA_PATH}"
+    elif [[ -d "/opt/cuda" ]]; then
+        record_warn "CUDA_PATH is unset (recommended on Arch: export CUDA_PATH=/opt/cuda)"
+    elif [[ -d "/usr/local/cuda" ]]; then
+        log_info "CUDA toolkit detected at /usr/local/cuda (CUDA_PATH unset)"
+    fi
 }
 
 main() {
@@ -280,6 +360,7 @@ main() {
     check_gpu
     check_ram
     check_storage
+    check_kernel_runtime_limits
     check_tailscale
     check_toolchains
 

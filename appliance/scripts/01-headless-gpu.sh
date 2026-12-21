@@ -146,9 +146,53 @@ done
 EOF
 }
 
+render_thermal_watchdog_script() {
+    cat <<'EOF'
+#!/usr/bin/env bash
+# Invoked periodically by emoe-thermal-watchdog.timer.
+set -euo pipefail
+
+GPU_ENV="/etc/emoe/gpu.env"
+if [[ -r "${GPU_ENV}" ]]; then
+    # shellcheck disable=SC1090
+    source "${GPU_ENV}"
+fi
+
+: "${RTX4090_THERMAL_WARN_C:=80}"
+: "${RTX4090_THERMAL_ABORT_C:=86}"
+
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+    exit 0
+fi
+
+max_temp=0
+while IFS= read -r raw_t; do
+    t="$(printf '%s' "${raw_t}" | tr -cd '0-9')"
+    if [[ -n "${t}" ]] && (( t > max_temp )); then
+        max_temp="${t}"
+    fi
+done < <(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true)
+
+if (( max_temp >= RTX4090_THERMAL_ABORT_C )); then
+    msg="CRITICAL: RTX 4090 temp ${max_temp}C >= abort threshold ${RTX4090_THERMAL_ABORT_C}C; stopping llama-swap.service"
+    logger -p crit -t emoe-thermal-watchdog "${msg}" 2>/dev/null || printf '%s\n' "${msg}" >&2
+    if systemctl is-active --quiet llama-swap.service 2>/dev/null; then
+        systemctl stop llama-swap.service
+    fi
+elif (( max_temp >= RTX4090_THERMAL_WARN_C )); then
+    msg="WARN: RTX 4090 temp ${max_temp}C >= warn threshold ${RTX4090_THERMAL_WARN_C}C"
+    logger -p warning -t emoe-thermal-watchdog "${msg}" 2>/dev/null || printf '%s\n' "${msg}" >&2
+fi
+EOF
+}
+
 render_thermal_watchdog_note() {
     cat <<EOF
 # Thermal safety guidance (RTX 4090 Ada Lovelace, thermal throttle ~84 C, max ~90 C)
+# Live watchdog is installed as emoe-thermal-watchdog.service + emoe-thermal-watchdog.timer
+# (script: /opt/emoe/bin/emoe-thermal-watchdog.sh, warn >= ${THERMAL_WARN_C} C, abort >= ${THERMAL_ABORT_C} C).
+# - Check watchdog status:        systemctl status emoe-thermal-watchdog.timer
+# - Inspect watchdog logs:        journalctl -u emoe-thermal-watchdog.service -n 20
 # - Inspect live thermals/power:  nvidia-smi dmon -s pt -d 2
 # - Set quieter 350W cap:         sudo nvidia-smi -pl 350
 # - Emergency reset clock/power:  sudo nvidia-smi -rgc && sudo nvidia-smi -pl 450
@@ -156,12 +200,6 @@ render_thermal_watchdog_note() {
 #     sudo systemctl set-default graphical.target
 #     sudo systemctl enable --now sddm.service   # or gdm/greetd
 #     sudo reboot
-# - Example watchdog loop (warn >= ${THERMAL_WARN_C} C, stop llama-swap >= ${THERMAL_ABORT_C} C):
-#     while true; do
-#       t=\$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits)
-#       [ "\$t" -ge ${THERMAL_ABORT_C} ] && systemctl stop llama-swap.service
-#       sleep 5
-#     done
 EOF
 }
 
@@ -191,12 +229,18 @@ main() {
         log_info "Keeping display manager units enabled (--keep-display-manager)"
     fi
 
-    # 2. Persist GPU tuning settings and boot helper script.
+    # 2. Persist GPU tuning settings, boot helper, and live thermal watchdog service/timer.
     ensure_dir "${CONFIG_DIR}" 0755
     write_file_content "${CONFIG_DIR}/gpu.env" 0644 "$(render_gpu_env)"
     write_file_content "${CONFIG_DIR}/thermal-watchdog.txt" 0644 "$(render_thermal_watchdog_note)"
     ensure_dir "${BIN_DIR}" 0755
     write_file_content "${BIN_DIR}/apply-rtx4090-tuning.sh" 0755 "$(render_tuning_helper)"
+    write_file_content "${BIN_DIR}/emoe-thermal-watchdog.sh" 0755 "$(render_thermal_watchdog_script)"
+
+    install_file_if_changed "${APPLIANCE_DIR}/systemd/emoe-thermal-watchdog.service" "/etc/systemd/system/emoe-thermal-watchdog.service" 0644
+    install_file_if_changed "${APPLIANCE_DIR}/systemd/emoe-thermal-watchdog.timer" "/etc/systemd/system/emoe-thermal-watchdog.timer" 0644
+    run_cmd systemctl daemon-reload
+    run_cmd systemctl enable --now emoe-thermal-watchdog.timer
 
     # 3. Enable nvidia-persistenced & apply immediate GPU settings.
     run_cmd systemctl enable --now nvidia-persistenced.service
@@ -212,10 +256,27 @@ main() {
         log_warn "nvidia-smi not installed; settings saved to ${CONFIG_DIR}/gpu.env for boot."
     fi
 
-    # 4. Verify/remind about blacklisting nouveau & checking free VRAM.
-    write_file_content "/etc/modprobe.d/blacklist-nouveau-emoe.conf" 0644 $'blacklist nouveau\noptions nouveau modeset=0\n'
+    # 4. Blacklist nouveau and rebuild initramfs (mkinitcpio -P) when changed.
+    local nouveau_conf="/etc/modprobe.d/blacklist-nouveau-emoe.conf"
+    local nouveau_content=$'blacklist nouveau\noptions nouveau modeset=0\n'
+    local nouveau_changed=1
+    if [[ -f "${nouveau_conf}" ]] && [[ "$(cat "${nouveau_conf}")"$'\n' == "${nouveau_content}" ]]; then
+        nouveau_changed=0
+    fi
+    write_file_content "${nouveau_conf}" 0644 "${nouveau_content}"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log_info "[DRY-RUN] WOULD run mkinitcpio -P if ${nouveau_conf} changed and mkinitcpio is installed"
+    elif [[ "${nouveau_changed}" -eq 1 ]]; then
+        if have_cmd mkinitcpio; then
+            run_cmd mkinitcpio -P
+        else
+            log_warn "mkinitcpio not found; rebuild your initramfs manually so nouveau stays blacklisted."
+        fi
+    else
+        log_info "nouveau blacklist unchanged; skipping mkinitcpio -P."
+    fi
 
-    log_info "Thermal watchdog guidance saved to ${CONFIG_DIR}/thermal-watchdog.txt"
+    log_info "Thermal watchdog active via emoe-thermal-watchdog.timer (notes: ${CONFIG_DIR}/thermal-watchdog.txt)"
     log_info "Revert to desktop anytime: sudo systemctl set-default graphical.target && sudo systemctl enable --now sddm.service && sudo reboot"
     mark_step_done "01-headless-gpu"
     log_ok "Headless GPU configuration complete. Reboot to drop active Hyprland sessions and free 100% of VRAM."

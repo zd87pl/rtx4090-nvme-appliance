@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -80,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     prompts = config_prompts if (config_prompts and not args.prompts) else _load_prompts(args.prompts)
+    emoe_bin = args.emoe_bin or os.environ.get("EMOE_BIN") or None
 
     report = run_benchmark_matrix(
         targets=targets,
@@ -89,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         runs=args.runs,
         mock=args.mock,
         base_url=args.base_url,
-        emoe_bin=args.emoe_bin,
+        emoe_bin=emoe_bin,
         telemetry_url=args.telemetry_url,
     )
     json_path, md_path = write_reports(report, args.output_dir)

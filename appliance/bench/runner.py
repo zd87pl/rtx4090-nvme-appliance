@@ -44,6 +44,7 @@ class BackendSummary:
     nvme_throughput_mb_s: float
     speculative_speedup: float
     errors: list[str]
+    nvme_read_bytes_per_s: float | None = None
 
 
 def percentile(values: list[float], pct: float) -> float:
@@ -87,6 +88,14 @@ def summarize_trials(
         )
 
     ttft_ms_values = [t.ttft_s * 1000.0 for t in trials]
+    explicit_bps_values = [t.nvme_bytes_per_s for t in trials if t.nvme_bytes_per_s is not None]
+    if len(explicit_bps_values) == len(trials):
+        mean_bps = float(statistics.mean(explicit_bps_values))
+        mean_mb_s = mean_bps / 1_000_000.0
+    else:
+        mean_mb_s = float(statistics.mean(t.nvme_throughput_mb_s for t in trials))
+        mean_bps = mean_mb_s * 1_000_000.0
+
     return BackendSummary(
         backend=target.backend,
         model=trials[0].model,
@@ -99,9 +108,10 @@ def summarize_trials(
         vram_hit_ratio=round(statistics.mean(t.vram_hit_ratio for t in trials), 4),
         ram_hit_ratio=round(statistics.mean(t.ram_hit_ratio for t in trials), 4),
         nvme_hit_ratio=round(statistics.mean(t.nvme_hit_ratio for t in trials), 4),
-        nvme_throughput_mb_s=round(statistics.mean(t.nvme_throughput_mb_s for t in trials), 1),
+        nvme_throughput_mb_s=round(mean_mb_s, 1),
         speculative_speedup=round(statistics.mean(t.speculative_speedup for t in trials), 3),
         errors=errors,
+        nvme_read_bytes_per_s=round(mean_bps, 1),
     )
 
 
@@ -126,6 +136,11 @@ def _execute_trial(
 
 def push_telemetry(telemetry_url: str, summary: BackendSummary) -> bool:
     """Best-effort POST of a backend summary to emoe-telemetry `/ingest`."""
+    nvme_bps = (
+        summary.nvme_read_bytes_per_s
+        if summary.nvme_read_bytes_per_s is not None
+        else summary.nvme_throughput_mb_s * 1_000_000.0
+    )
     payload = {
         "active_model": summary.model,
         "active_backend": summary.backend,
@@ -135,7 +150,7 @@ def push_telemetry(telemetry_url: str, summary: BackendSummary) -> bool:
         "vram_hit_ratio": summary.vram_hit_ratio,
         "ram_hit_ratio": summary.ram_hit_ratio,
         "nvme_hit_ratio": summary.nvme_hit_ratio,
-        "nvme_read_bytes_per_s": summary.nvme_throughput_mb_s * 1_000_000.0,
+        "nvme_read_bytes_per_s": nvme_bps,
         "speculative_speedup": summary.speculative_speedup,
     }
     req = urllib.request.Request(
