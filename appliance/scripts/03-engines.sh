@@ -116,6 +116,53 @@ detect_jobs() {
 
 BUILD_JOBS="$(detect_jobs)"
 MANIFEST_ENTRIES=()
+LAST_BUILD_STATUS="skipped"
+
+setup_toolchains_env() {
+    # Prepend invoking user's ~/.cargo/bin (handling sudo/SUDO_USER!) and /opt/cuda/bin.
+    local invoking_home=""
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        if have_cmd python3; then
+            invoking_home="$(python3 -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "${SUDO_USER}" 2>/dev/null || true)"
+        elif have_cmd getent; then
+            invoking_home="$(getent passwd "${SUDO_USER}" | cut -d: -f6 || true)"
+        fi
+    fi
+
+    local p
+    for p in "/root/.cargo/bin" "${HOME:-}/.cargo/bin" "${invoking_home:+${invoking_home}/.cargo/bin}" "/usr/local/cuda/bin" "/opt/cuda/bin"; do
+        if [[ -n "${p}" && -d "${p}" ]]; then
+            case ":${PATH}:" in
+                *":${p}:"*) ;;
+                *) PATH="${p}:${PATH}" ;;
+            esac
+        fi
+    done
+    export PATH
+
+    if [[ -z "${CUDA_PATH:-}" ]]; then
+        if [[ -d "/opt/cuda" ]]; then
+            export CUDA_PATH="/opt/cuda"
+        elif [[ -d "/usr/local/cuda" ]]; then
+            export CUDA_PATH="/usr/local/cuda"
+        fi
+    fi
+    if [[ -n "${CUDA_PATH:-}" && -x "${CUDA_PATH}/bin/nvcc" ]]; then
+        export CUDACXX="${CUDACXX:-${CUDA_PATH}/bin/nvcc}"
+        export CMAKE_CUDA_COMPILER="${CMAKE_CUDA_COMPILER:-${CUDA_PATH}/bin/nvcc}"
+    elif have_cmd nvcc; then
+        local nvcc_path
+        nvcc_path="$(command -v nvcc)"
+        export CUDACXX="${CUDACXX:-${nvcc_path}}"
+        export CMAKE_CUDA_COMPILER="${CMAKE_CUDA_COMPILER:-${nvcc_path}}"
+    fi
+
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log_info "[DRY-RUN] Toolchain env: CUDA_PATH=${CUDA_PATH:-<unset>} CUDACXX=${CUDACXX:-<unset>} CMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER:-<unset>}"
+    else
+        log_info "Toolchain env: CUDA_PATH=${CUDA_PATH:-<unset>} CUDACXX=${CUDACXX:-<unset>} cargo=$(command -v cargo || printf '<absent>') nvcc=$(command -v nvcc || printf '<absent>')"
+    fi
+}
 
 should_build() {
     local name="$1"
@@ -123,6 +170,33 @@ should_build() {
         return 0
     fi
     csv_contains "${ONLY_LIST}" "${name}"
+}
+
+is_commit_sha() {
+    local ref="$1"
+    [[ "${ref}" =~ ^[0-9a-f]{7,40}$ ]]
+}
+
+link_verified_binary() {
+    local label="$1"
+    local link_dest="$2"
+    shift 2
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log_info "[DRY-RUN] verify executable candidate for ${label} and link -> ${link_dest}"
+        LAST_BUILD_STATUS="dry-run"
+        return 0
+    fi
+    local cand
+    for cand in "$@"; do
+        if [[ -x "${cand}" ]]; then
+            run_cmd ln -sf "${cand}" "${link_dest}"
+            LAST_BUILD_STATUS="built"
+            return 0
+        fi
+    done
+    log_error "Expected executable for ${label} not found among: $*"
+    LAST_BUILD_STATUS="failed"
+    return 1
 }
 
 record_manifest_entry() {
@@ -148,6 +222,13 @@ clone_or_update() {
     if [[ -d "${dest}/.git" ]]; then
         run_cmd git -C "${dest}" fetch --depth 1 origin "${ref}"
         run_cmd git -C "${dest}" checkout --force FETCH_HEAD
+    elif is_commit_sha "${ref}"; then
+        # git clone --branch rejects raw commit SHAs; init + shallow fetch supports them.
+        run_cmd mkdir -p "${dest}"
+        run_cmd git -C "${dest}" init
+        run_cmd git -C "${dest}" remote add origin "${repo}"
+        run_cmd git -C "${dest}" fetch --depth 1 origin "${ref}"
+        run_cmd git -C "${dest}" checkout --force FETCH_HEAD
     else
         ensure_dir "${SRC_DIR}" 0755
         run_cmd git clone --depth 1 --branch "${ref}" "${repo}" "${dest}"
@@ -159,17 +240,33 @@ build_llama_cpp() {
     clone_or_update "llama.cpp" "${LLAMA_CPP_REPO}" "${LLAMA_CPP_REF}"
     local src="${SRC_DIR}/llama.cpp"
     local bld="${src}/build"
+    local cmake_extra=()
+    if [[ -n "${CMAKE_CUDA_COMPILER:-}" ]]; then
+        cmake_extra+=("-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+    fi
     run_cmd cmake -S "${src}" -B "${bld}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+        ${cmake_extra[@]+"${cmake_extra[@]}"} \
         -DLLAMA_BUILD_SERVER=ON \
         -DLLAMA_CURL=OFF
     run_cmd cmake --build "${bld}" --config Release -j "${BUILD_JOBS}" --target llama-server llama-cli llama-bench
-    run_cmd ln -sf "${bld}/bin/llama-server" "${BIN_DIR}/llama-server"
-    run_cmd ln -sf "${bld}/bin/llama-cli" "${BIN_DIR}/llama-cli"
-    run_cmd ln -sf "${bld}/bin/llama-bench" "${BIN_DIR}/llama-bench"
-    record_manifest_entry "llama.cpp" "${LLAMA_CPP_REPO}" "${LLAMA_CPP_REF}" "${BIN_DIR}/llama-server" "planned_or_built"
+    local status="dry-run"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        local ok=1
+        link_verified_binary "llama-server" "${BIN_DIR}/llama-server" "${bld}/bin/llama-server" || ok=0
+        link_verified_binary "llama-cli" "${BIN_DIR}/llama-cli" "${bld}/bin/llama-cli" || ok=0
+        link_verified_binary "llama-bench" "${BIN_DIR}/llama-bench" "${bld}/bin/llama-bench" || ok=0
+        if (( ok == 1 )); then
+            status="built"
+        else
+            status="failed"
+        fi
+    else
+        link_verified_binary "llama-server" "${BIN_DIR}/llama-server" "${bld}/bin/llama-server"
+    fi
+    record_manifest_entry "llama.cpp" "${LLAMA_CPP_REPO}" "${LLAMA_CPP_REF}" "${BIN_DIR}/llama-server" "${status}"
 }
 
 build_xolotl() {
@@ -177,22 +274,21 @@ build_xolotl() {
     clone_or_update "xolotl" "${XOLOTL_REPO}" "${XOLOTL_REF}"
     local src="${SRC_DIR}/xolotl"
     local bld="${src}/build"
+    local cmake_extra=()
+    if [[ -n "${CMAKE_CUDA_COMPILER:-}" ]]; then
+        cmake_extra+=("-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+    fi
     run_cmd cmake -S "${src}" -B "${bld}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+        ${cmake_extra[@]+"${cmake_extra[@]}"} \
         -DLLAMA_BUILD_SERVER=ON
     run_cmd cmake --build "${bld}" --config Release -j "${BUILD_JOBS}"
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-        log_info "[DRY-RUN] link built Xolotl server binary -> ${BIN_DIR}/xolotl-server"
-    elif [[ -x "${bld}/bin/llama-server" ]]; then
-        ln -sf "${bld}/bin/llama-server" "${BIN_DIR}/xolotl-server"
-    elif [[ -x "${bld}/bin/xolotl-server" ]]; then
-        ln -sf "${bld}/bin/xolotl-server" "${BIN_DIR}/xolotl-server"
-    else
-        log_warn "Xolotl build completed; inspect ${bld}/bin to symlink ${BIN_DIR}/xolotl-server."
-    fi
-    record_manifest_entry "xolotl" "${XOLOTL_REPO}" "${XOLOTL_REF}" "${BIN_DIR}/xolotl-server" "planned_or_built"
+    LAST_BUILD_STATUS="failed"
+    link_verified_binary "xolotl-server" "${BIN_DIR}/xolotl-server" \
+        "${bld}/bin/xolotl-server" "${bld}/bin/llama-server" || true
+    record_manifest_entry "xolotl" "${XOLOTL_REPO}" "${XOLOTL_REF}" "${BIN_DIR}/xolotl-server" "${LAST_BUILD_STATUS}"
 }
 
 build_colibri() {
@@ -200,22 +296,34 @@ build_colibri() {
     clone_or_update "colibri" "${COLIBRI_REPO}" "${COLIBRI_REF}"
     local src="${SRC_DIR}/colibri"
     local bld="${src}/build"
+    local status="skipped"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         log_info "[DRY-RUN] detect CMakeLists.txt or Makefile in ${src} and build with CUDA_ARCH=${CUDA_ARCH}"
-        log_info "[DRY-RUN] link built colibri binary -> ${BIN_DIR}/colibri-server"
+        log_info "[DRY-RUN] verify built colibri binary and link -> ${BIN_DIR}/colibri-server"
+        status="dry-run"
     elif [[ -f "${src}/CMakeLists.txt" ]]; then
+        local cmake_extra=()
+        if [[ -n "${CMAKE_CUDA_COMPILER:-}" ]]; then
+            cmake_extra+=("-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+        fi
         run_cmd cmake -S "${src}" -B "${bld}" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+            ${cmake_extra[@]+"${cmake_extra[@]}"}
         run_cmd cmake --build "${bld}" -j "${BUILD_JOBS}"
-        ln -sf "${bld}/colibri" "${BIN_DIR}/colibri-server" 2>/dev/null || true
+        link_verified_binary "colibri-server" "${BIN_DIR}/colibri-server" \
+            "${bld}/colibri" "${bld}/bin/colibri" "${bld}/colibri-server" || true
+        status="${LAST_BUILD_STATUS}"
     elif [[ -f "${src}/Makefile" ]]; then
         run_cmd make -C "${src}" -j "${BUILD_JOBS}" CUDA_ARCH="sm_${CUDA_ARCH}"
-        ln -sf "${src}/colibri" "${BIN_DIR}/colibri-server" 2>/dev/null || true
+        link_verified_binary "colibri-server" "${BIN_DIR}/colibri-server" \
+            "${src}/colibri" "${src}/build/colibri" || true
+        status="${LAST_BUILD_STATUS}"
     else
-        log_warn "colibri build system not auto-detected in ${src}; review upstream README."
+        log_warn "colibri build system not auto-detected in ${src}; review upstream README (marking skipped)."
+        status="skipped"
     fi
-    record_manifest_entry "colibri" "${COLIBRI_REPO}" "${COLIBRI_REF}" "${BIN_DIR}/colibri-server" "planned_or_built"
+    record_manifest_entry "colibri" "${COLIBRI_REPO}" "${COLIBRI_REF}" "${BIN_DIR}/colibri-server" "${status}"
 }
 
 build_open_jet() {
@@ -223,36 +331,56 @@ build_open_jet() {
     clone_or_update "open-jet" "${OPEN_JET_REPO}" "${OPEN_JET_REF}"
     local src="${SRC_DIR}/open-jet"
     local bld="${src}/build"
+    local status="skipped"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         log_info "[DRY-RUN] cmake/cargo build ${src} targeting CUDA sm_${CUDA_ARCH}"
-        log_info "[DRY-RUN] link built open-jet server binary -> ${BIN_DIR}/open-jet-server"
+        log_info "[DRY-RUN] verify built open-jet binary and link -> ${BIN_DIR}/open-jet-server"
+        status="dry-run"
     elif [[ -f "${src}/CMakeLists.txt" ]]; then
+        local cmake_extra=()
+        if [[ -n "${CMAKE_CUDA_COMPILER:-}" ]]; then
+            cmake_extra+=("-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+        fi
         run_cmd cmake -S "${src}" -B "${bld}" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+            ${cmake_extra[@]+"${cmake_extra[@]}"}
         run_cmd cmake --build "${bld}" -j "${BUILD_JOBS}"
-        ln -sf "${bld}/open-jet" "${BIN_DIR}/open-jet-server" 2>/dev/null || true
+        link_verified_binary "open-jet-server" "${BIN_DIR}/open-jet-server" \
+            "${bld}/open-jet" "${bld}/bin/open-jet" "${bld}/open-jet-server" || true
+        status="${LAST_BUILD_STATUS}"
     elif [[ -f "${src}/Cargo.toml" ]]; then
         run_cmd cargo build --manifest-path "${src}/Cargo.toml" --release
-        ln -sf "${src}/target/release/open-jet" "${BIN_DIR}/open-jet-server" 2>/dev/null || true
+        link_verified_binary "open-jet-server" "${BIN_DIR}/open-jet-server" \
+            "${src}/target/release/open-jet" "${src}/target/release/open-jet-server" || true
+        status="${LAST_BUILD_STATUS}"
     else
-        log_warn "open-jet build system not auto-detected in ${src}; review upstream README."
+        log_warn "open-jet build system not auto-detected in ${src}; review upstream README (marking skipped)."
+        status="skipped"
     fi
-    record_manifest_entry "open-jet" "${OPEN_JET_REPO}" "${OPEN_JET_REF}" "${BIN_DIR}/open-jet-server" "planned_or_built"
+    record_manifest_entry "open-jet" "${OPEN_JET_REPO}" "${OPEN_JET_REF}" "${BIN_DIR}/open-jet-server" "${status}"
 }
 
 build_llama_swap() {
     log_step "Building llama-swap (mostlygeek/llama-swap)"
     clone_or_update "llama-swap" "${LLAMA_SWAP_REPO}" "${LLAMA_SWAP_REF}"
     local src="${SRC_DIR}/llama-swap"
+    local status="dry-run"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         log_info "[DRY-RUN] (cd ${src} && go build -o ${BIN_DIR}/llama-swap .)"
     elif have_cmd go; then
         run_sh "cd $(printf '%q' "${src}") && go build -o $(printf '%q' "${BIN_DIR}/llama-swap") ."
+        if [[ -x "${BIN_DIR}/llama-swap" ]]; then
+            status="built"
+        else
+            log_error "go build did not produce executable ${BIN_DIR}/llama-swap"
+            status="failed"
+        fi
     else
-        die "Go compiler not found; install 'go' via pacman or download llama-swap release binary to ${BIN_DIR}/llama-swap."
+        log_error "Go compiler not found; install 'go' via pacman or download llama-swap release binary to ${BIN_DIR}/llama-swap."
+        status="failed"
     fi
-    record_manifest_entry "llama-swap" "${LLAMA_SWAP_REPO}" "${LLAMA_SWAP_REF}" "${BIN_DIR}/llama-swap" "planned_or_built"
+    record_manifest_entry "llama-swap" "${LLAMA_SWAP_REPO}" "${LLAMA_SWAP_REF}" "${BIN_DIR}/llama-swap" "${status}"
 }
 
 build_local_emoe() {
@@ -260,10 +388,25 @@ build_local_emoe() {
     local eng_dir="${REPO_ROOT}/engine"
     local cuda_dir="${eng_dir}/cuda"
     local cuda_bld="${cuda_dir}/build"
+    local cmake_extra=()
+    if [[ "${ENABLE_LOCAL_CUDA}" != "OFF" && -n "${CMAKE_CUDA_COMPILER:-}" ]]; then
+        cmake_extra+=("-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+    fi
+    if [[ "${ENABLE_LOCAL_CUDA}" != "OFF" ]]; then
+        if [[ "${DRY_RUN}" -eq 1 ]]; then
+            log_info "[DRY-RUN] verify nvcc --version and sm_${CUDA_ARCH} CUDA build (and check 'emoe-cuda-ffi --features cuda')"
+        elif have_cmd nvcc; then
+            run_cmd nvcc --version
+        else
+            log_warn "nvcc not found in PATH or /opt/cuda/bin; building engine/cuda without CUDA (CPU ref only)."
+        fi
+    fi
+
     run_cmd cmake -S "${cuda_dir}" -B "${cuda_bld}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DEMOE_ENABLE_CUDA="${ENABLE_LOCAL_CUDA}" \
-        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}"
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+        ${cmake_extra[@]+"${cmake_extra[@]}"}
     run_cmd cmake --build "${cuda_bld}" -j "${BUILD_JOBS}"
     run_cmd ctest --test-dir "${cuda_bld}" --output-on-failure
 
@@ -273,13 +416,29 @@ build_local_emoe() {
     fi
     if [[ -n "${cargo_features}" ]]; then
         run_sh "EMOE_CUDA_BUILD_DIR=$(printf '%q' "${cuda_bld}") cargo build --manifest-path $(printf '%q' "${eng_dir}/Cargo.toml") --workspace --release ${cargo_features}"
+        log_info "Verify sm_${CUDA_ARCH} FFI parity on GPU host: EMOE_CUDA_BUILD_DIR=${cuda_bld} cargo test --manifest-path ${eng_dir}/Cargo.toml -p emoe-cuda-ffi --features cuda"
     else
         run_cmd cargo build --manifest-path "${eng_dir}/Cargo.toml" --workspace --release
+        if [[ "${ENABLE_LOCAL_CUDA}" != "OFF" ]]; then
+            log_info "Once nvcc is installed: EMOE_CUDA_BUILD_DIR=${cuda_bld} cargo test --manifest-path ${eng_dir}/Cargo.toml -p emoe-cuda-ffi --features cuda"
+        fi
     fi
-    run_cmd ln -sf "${eng_dir}/target/release/emoe" "${BIN_DIR}/emoe"
-    run_cmd ln -sf "${eng_dir}/target/release/emoe-pack" "${BIN_DIR}/emoe-pack"
-    run_cmd ln -sf "${eng_dir}/target/release/emoe-sim" "${BIN_DIR}/emoe-sim"
-    record_manifest_entry "emoe" "local://engine" "workspace" "${BIN_DIR}/emoe" "planned_or_built"
+
+    local status="dry-run"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        local ok=1
+        link_verified_binary "emoe" "${BIN_DIR}/emoe" "${eng_dir}/target/release/emoe" || ok=0
+        link_verified_binary "emoe-pack" "${BIN_DIR}/emoe-pack" "${eng_dir}/target/release/emoe-pack" || ok=0
+        link_verified_binary "emoe-sim" "${BIN_DIR}/emoe-sim" "${eng_dir}/target/release/emoe-sim" || ok=0
+        if (( ok == 1 )); then
+            status="built"
+        else
+            status="failed"
+        fi
+    else
+        link_verified_binary "emoe" "${BIN_DIR}/emoe" "${eng_dir}/target/release/emoe"
+    fi
+    record_manifest_entry "emoe" "local://engine" "workspace" "${BIN_DIR}/emoe" "${status}"
 }
 
 write_manifest() {
@@ -312,6 +471,8 @@ main() {
 
     require_linux_unless_dry_run "03-engines.sh"
     require_root_unless_dry_run
+
+    setup_toolchains_env
 
     ensure_dir "${INSTALL_PREFIX}" 0755
     ensure_dir "${SRC_DIR}" 0755

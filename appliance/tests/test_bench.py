@@ -71,15 +71,43 @@ def test_parse_emoe_sim_json_nested_and_flat() -> None:
     assert res.nvme_throughput_mb_s == pytest.approx(7250.0)
     assert res.speculative_speedup == pytest.approx(1.38)
 
+    # Explicit byte-exact & MiB/s vs decimal MB/s conversions.
+    exact_bps = parse_emoe_sim_json(
+        json.dumps({"decode_tok_s": 10.0, "bytes_per_s": 7_000_000_000.0}),
+        target,
+        "p",
+    )
+    assert exact_bps.nvme_bytes_per_s == pytest.approx(7_000_000_000.0)
+    assert exact_bps.nvme_throughput_mb_s == pytest.approx(7000.0)
+
+    mib_json = parse_emoe_sim_json(
+        json.dumps({"decode_tok_s": 10.0, "nvme_throughput_mib_s": 6675.72021484375}),
+        target,
+        "p",
+    )
+    assert mib_json.nvme_bytes_per_s == pytest.approx(7_000_000_000.0)
+    assert mib_json.nvme_throughput_mb_s == pytest.approx(7000.0)
+
+    dec_json = parse_emoe_sim_json(
+        json.dumps({"decode_tok_s": 10.0, "nvme_throughput_mb_s_decimal": 6543.2}),
+        target,
+        "p",
+    )
+    assert dec_json.nvme_bytes_per_s == pytest.approx(6_543_200_000.0)
+    assert dec_json.nvme_throughput_mb_s == pytest.approx(6543.2)
+
 
 def test_http_sse_adapter_against_local_mock_server() -> None:
+    seen_payloads: list[dict[str, object]] = []
+
     class _SseHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
+            raw = self.rfile.read(length)
+            seen_payloads.append(json.loads(raw.decode("utf-8")))
             body = (
                 'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
                 'data: {"choices":[{"delta":{"content":" there"}}],'
@@ -103,6 +131,7 @@ def test_http_sse_adapter_against_local_mock_server() -> None:
         assert res.tokens_generated == 2
         assert res.decode_tok_s == pytest.approx(42.5)
         assert res.prefill_tok_s == pytest.approx(600.0)
+        assert seen_payloads[0]["stream_options"] == {"include_usage": True}
     finally:
         srv.shutdown()
         srv.server_close()
@@ -174,3 +203,24 @@ def test_bench_cli_mock(tmp_path: Path) -> None:
     assert rc == 0
     assert len(list(tmp_path.glob("bench-*.json"))) == 1
     assert len(list(tmp_path.glob("bench-*.md"))) == 1
+
+
+def test_bench_cli_emoe_bin_env_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_emoe = tmp_path / "emoe-env"
+    fake_emoe.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '{\"decode_tok_s\":11.5,\"ttft_ms\":180,\"bytes_per_s\":7000000000,\"tokens_generated\":16}\\n'\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_emoe, 0o755)
+    monkeypatch.setenv("EMOE_BIN", str(fake_emoe))
+
+    rc = bench_main(["--backends", "emoe", "--runs", "1", "--warmup", "0", "--output-dir", str(tmp_path)])
+    assert rc == 0
+    json_files = list(tmp_path.glob("bench-*.json"))
+    assert len(json_files) == 1
+    data = json.loads(json_files[0].read_text(encoding="utf-8"))
+    assert data["config"]["emoe_bin"] == str(fake_emoe)
+    assert data["results"][0]["source"] == "emoe-sim"
+    assert data["results"][0]["nvme_throughput_mb_s"] == pytest.approx(7000.0)
+    assert data["results"][0]["nvme_read_bytes_per_s"] == pytest.approx(7_000_000_000.0)

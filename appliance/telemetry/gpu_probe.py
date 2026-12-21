@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
@@ -207,6 +208,103 @@ class MockGpuProbe:
 
     def sample(self) -> GpuSnapshot:
         return self._snapshot
+
+
+def _error_snapshot(probe_name: str, exc: BaseException) -> GpuSnapshot:
+    return GpuSnapshot(
+        name=f"probe-error: {type(exc).__name__}",
+        vram_used_bytes=0,
+        vram_total_bytes=0,
+        temperature_c=0.0,
+        power_watts=0.0,
+        utilization_ratio=0.0,
+        pcie_rx_bytes_per_s=0.0,
+        pcie_tx_bytes_per_s=0.0,
+        pcie_gen=0,
+        pcie_width=0,
+        probe_source=f"{probe_name}:error",
+    )
+
+
+class CachedGpuProbe:
+    """Non-blocking background sampler caching the latest GpuSnapshot.
+
+    Prevents `/metrics` scrapes from stalling ~1s while `nvidia-smi` / `dmon` executes.
+    """
+
+    def __init__(
+        self,
+        inner: GpuProbe,
+        *,
+        interval_s: float = 1.0,
+        start_immediately: bool = True,
+    ) -> None:
+        self._inner = inner
+        self._interval_s = max(0.05, float(interval_s))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._snapshot: GpuSnapshot = GpuSnapshot(
+            name=f"{inner.probe_name}:warming",
+            vram_used_bytes=0,
+            vram_total_bytes=0,
+            temperature_c=0.0,
+            power_watts=0.0,
+            utilization_ratio=0.0,
+            pcie_rx_bytes_per_s=0.0,
+            pcie_tx_bytes_per_s=0.0,
+            pcie_gen=0,
+            pcie_width=0,
+            probe_source=f"{inner.probe_name}:warming",
+        )
+        self._thread: threading.Thread | None = None
+        if start_immediately:
+            self.start()
+
+    @property
+    def probe_name(self) -> str:
+        return self._inner.probe_name
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name=f"emoe-gpu-probe-{self._inner.probe_name}",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                snap = self._inner.sample()
+            except Exception as exc:
+                snap = _error_snapshot(self._inner.probe_name, exc)
+            with self._lock:
+                self._snapshot = snap
+            if self._stop.wait(self._interval_s):
+                break
+
+    def sample(self) -> GpuSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        self._stop.set()
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_s)
+
+    def __enter__(self) -> CachedGpuProbe:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 def build_gpu_probe(mode: str = "auto") -> GpuProbe:

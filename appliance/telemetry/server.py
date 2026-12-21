@@ -8,7 +8,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .gpu_probe import GpuProbe, GpuSnapshot, build_gpu_probe
+from .gpu_probe import CachedGpuProbe, GpuProbe, GpuSnapshot, NvidiaSmiProbe, build_gpu_probe
 from .metrics import MetricsStore
 
 MAX_INGEST_BYTES = 65_536
@@ -31,6 +31,12 @@ class TelemetryHTTPServer(ThreadingHTTPServer):
         self.store = store
         self.probe = probe
         super().__init__(server_address, TelemetryRequestHandler)
+
+    def server_close(self) -> None:
+        close_fn = getattr(self.probe, "close", None)
+        if callable(close_fn):
+            close_fn()
+        super().server_close()
 
 
 class TelemetryRequestHandler(BaseHTTPRequestHandler):
@@ -168,8 +174,15 @@ def create_server(
     *,
     probe: GpuProbe | None = None,
     store: MetricsStore | None = None,
+    cache_interval_s: float = 1.0,
 ) -> TelemetryHTTPServer:
-    """Create a configured TelemetryHTTPServer instance."""
+    """Create a configured TelemetryHTTPServer instance.
+
+    Real `NvidiaSmiProbe` instances are wrapped in a background `CachedGpuProbe`
+    so HTTP `/metrics` scrapes never block on `nvidia-smi` / `dmon`.
+    """
     resolved_probe = probe if probe is not None else build_gpu_probe("auto")
+    if isinstance(resolved_probe, NvidiaSmiProbe):
+        resolved_probe = CachedGpuProbe(resolved_probe, interval_s=cache_interval_s)
     resolved_store = store if store is not None else MetricsStore()
     return TelemetryHTTPServer((host, port), resolved_store, resolved_probe)

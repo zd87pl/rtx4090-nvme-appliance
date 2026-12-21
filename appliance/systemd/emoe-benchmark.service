@@ -7,9 +7,11 @@ Wants=llama-swap.service
 Type=oneshot
 User=emoe
 Group=emoe
+SupplementaryGroups=video render
+Environment=EMOE_BIN=/opt/emoe/bin/emoe
 EnvironmentFile=-/etc/emoe/models.env
 Environment=PYTHONPATH=/opt/emoe/appliance
-ExecStart=/usr/bin/python3 -m bench --output-dir /var/lib/emoe-appliance/benchmarks --telemetry-url http://127.0.0.1:9108/ingest
+ExecStart=/usr/bin/python3 -m bench --emoe-bin ${EMOE_BIN} --output-dir /var/lib/emoe-appliance/benchmarks --telemetry-url http://127.0.0.1:9108/ingest
 LimitMEMLOCK=infinity
 CPUSchedulingPolicy=other
 Nice=10

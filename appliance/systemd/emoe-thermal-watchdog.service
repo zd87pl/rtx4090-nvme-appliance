@@ -1,0 +1,14 @@
+[Unit]
+Description=RTX 4090 Thermal Watchdog (Warns at threshold, stops llama-swap at abort temp)
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/emoe/gpu.env
+ExecStart=/opt/emoe/bin/emoe-thermal-watchdog.sh
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

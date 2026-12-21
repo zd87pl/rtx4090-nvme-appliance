@@ -11,7 +11,18 @@ from typing import Any
 from .gpu_probe import GpuSnapshot
 
 _STRING_FIELDS = frozenset({"active_model", "active_backend"})
-_RATIO_FIELDS = frozenset({"vram_hit_ratio", "ram_hit_ratio", "nvme_hit_ratio"})
+_RATIO_FIELDS = frozenset(
+    {
+        "vram_hit_ratio",
+        "ram_hit_ratio",
+        "nvme_hit_ratio",
+        "worst_layer_miss_ratio",
+        "kv_vram_hit_ratio",
+        "kv_ram_hit_ratio",
+        "kv_nvme_hit_ratio",
+        "prefetch_accuracy_ratio",
+    }
+)
 _FLOAT_FIELDS = frozenset(
     {
         "decode_tok_s",
@@ -20,11 +31,32 @@ _FLOAT_FIELDS = frozenset(
         "vram_hit_ratio",
         "ram_hit_ratio",
         "nvme_hit_ratio",
+        "worst_layer_miss_ratio",
+        "p99_layer_stall_us",
+        "kv_vram_hit_ratio",
+        "kv_ram_hit_ratio",
+        "kv_nvme_hit_ratio",
         "nvme_read_bytes_per_s",
+        "nvme_latency_p50_us",
+        "nvme_latency_p95_us",
+        "nvme_latency_p99_us",
+        "nvme_queue_depth",
+        "prefetch_accuracy_ratio",
         "speculative_speedup",
+        "speculative_avg_k",
     }
 )
-_INT_FIELDS = frozenset({"vram_requests_total", "ram_requests_total", "nvme_requests_total"})
+_INT_FIELDS = frozenset(
+    {
+        "vram_requests_total",
+        "ram_requests_total",
+        "nvme_requests_total",
+        "worst_layer_id",
+        "kv_pages_evicted_total",
+        "prefetch_hits_total",
+        "prefetch_wasted_total",
+    }
+)
 ALLOWED_INGEST_FIELDS = _STRING_FIELDS | _FLOAT_FIELDS | _INT_FIELDS
 
 
@@ -43,8 +75,23 @@ class EngineMetrics:
     vram_requests_total: int = 0
     ram_requests_total: int = 0
     nvme_requests_total: int = 0
+    worst_layer_miss_ratio: float = 0.0
+    worst_layer_id: int = 0
+    p99_layer_stall_us: float = 0.0
+    kv_vram_hit_ratio: float = 0.0
+    kv_ram_hit_ratio: float = 0.0
+    kv_nvme_hit_ratio: float = 0.0
+    kv_pages_evicted_total: int = 0
     nvme_read_bytes_per_s: float = 0.0
+    nvme_latency_p50_us: float = 0.0
+    nvme_latency_p95_us: float = 0.0
+    nvme_latency_p99_us: float = 0.0
+    nvme_queue_depth: float = 0.0
+    prefetch_accuracy_ratio: float = 0.0
+    prefetch_hits_total: int = 0
+    prefetch_wasted_total: int = 0
     speculative_speedup: float = 1.0
+    speculative_avg_k: float = 0.0
 
 
 def _escape_prom_label(value: str) -> str:
@@ -170,9 +217,46 @@ class MetricsStore:
             "# HELP emoe_nvme_read_bytes_per_second Sustained NVMe slab read throughput in bytes/sec.",
             "# TYPE emoe_nvme_read_bytes_per_second gauge",
             f"emoe_nvme_read_bytes_per_second {_fmt_float(m.nvme_read_bytes_per_s)}",
+            "# HELP emoe_worst_layer_miss_ratio Worst per-layer expert cache miss ratio (0..1).",
+            "# TYPE emoe_worst_layer_miss_ratio gauge",
+            f"emoe_worst_layer_miss_ratio {_fmt_float(m.worst_layer_miss_ratio)}",
+            "# HELP emoe_worst_layer_id Layer index exhibiting the highest miss ratio.",
+            "# TYPE emoe_worst_layer_id gauge",
+            f"emoe_worst_layer_id {m.worst_layer_id}",
+            "# HELP emoe_layer_stall_p99_microseconds P99 per-layer stall latency in microseconds.",
+            "# TYPE emoe_layer_stall_p99_microseconds gauge",
+            f"emoe_layer_stall_p99_microseconds {_fmt_float(m.p99_layer_stall_us)}",
+            "# HELP emoe_kv_cache_tier_hit_ratio Hit ratio per KV-cache tier (VRAM/RAM/NVMe).",
+            "# TYPE emoe_kv_cache_tier_hit_ratio gauge",
+            f'emoe_kv_cache_tier_hit_ratio{{tier="vram"}} {_fmt_float(m.kv_vram_hit_ratio)}',
+            f'emoe_kv_cache_tier_hit_ratio{{tier="ram"}} {_fmt_float(m.kv_ram_hit_ratio)}',
+            f'emoe_kv_cache_tier_hit_ratio{{tier="nvme"}} {_fmt_float(m.kv_nvme_hit_ratio)}',
+            "# HELP emoe_kv_pages_evicted_total Total 4 KiB KV pages evicted across tiers.",
+            "# TYPE emoe_kv_pages_evicted_total counter",
+            f"emoe_kv_pages_evicted_total {m.kv_pages_evicted_total}",
+            "# HELP emoe_nvme_read_latency_microseconds NVMe read latency quantiles in microseconds.",
+            "# TYPE emoe_nvme_read_latency_microseconds gauge",
+            f'emoe_nvme_read_latency_microseconds{{quantile="0.5"}} {_fmt_float(m.nvme_latency_p50_us)}',
+            f'emoe_nvme_read_latency_microseconds{{quantile="0.95"}} {_fmt_float(m.nvme_latency_p95_us)}',
+            f'emoe_nvme_read_latency_microseconds{{quantile="0.99"}} {_fmt_float(m.nvme_latency_p99_us)}',
+            "# HELP emoe_nvme_queue_depth Observed in-flight NVMe I/O queue depth.",
+            "# TYPE emoe_nvme_queue_depth gauge",
+            f"emoe_nvme_queue_depth {_fmt_float(m.nvme_queue_depth)}",
+            "# HELP emoe_prefetch_accuracy_ratio Fraction of prefetched expert slabs consumed.",
+            "# TYPE emoe_prefetch_accuracy_ratio gauge",
+            f"emoe_prefetch_accuracy_ratio {_fmt_float(m.prefetch_accuracy_ratio)}",
+            "# HELP emoe_prefetch_hits_total Total prefetched expert slabs consumed.",
+            "# TYPE emoe_prefetch_hits_total counter",
+            f"emoe_prefetch_hits_total {m.prefetch_hits_total}",
+            "# HELP emoe_prefetch_wasted_total Total prefetched expert slabs evicted unused.",
+            "# TYPE emoe_prefetch_wasted_total counter",
+            f"emoe_prefetch_wasted_total {m.prefetch_wasted_total}",
             "# HELP emoe_speculative_speedup Ratio of cache-aware speculative decode speed vs baseline.",
             "# TYPE emoe_speculative_speedup gauge",
             f"emoe_speculative_speedup {_fmt_float(m.speculative_speedup)}",
+            "# HELP emoe_speculative_avg_k Mean speculative draft depth K.",
+            "# TYPE emoe_speculative_avg_k gauge",
+            f"emoe_speculative_avg_k {_fmt_float(m.speculative_avg_k)}",
             "# HELP emoe_gpu_vram_used_bytes GPU VRAM currently allocated in bytes.",
             "# TYPE emoe_gpu_vram_used_bytes gauge",
             f'emoe_gpu_vram_used_bytes{{gpu="{gpu_lbl}"}} {gpu.vram_used_bytes}',
