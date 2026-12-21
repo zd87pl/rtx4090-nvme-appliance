@@ -11,7 +11,10 @@ pub mod slab;
 pub mod synthetic;
 pub mod writer;
 
-pub use checksum::{crc32c, hex_digest, sha256, Crc32cHasher, Sha256Hasher};
+pub use checksum::{
+    crc32c, crc32c_backend_name, crc32c_update_slicing8, hex_digest, sha256, Crc32cHasher,
+    Sha256Hasher,
+};
 pub use gguf::{
     repack_gguf_to_emoe, write_synthetic_gguf, GgufFile, GgufTensorInfo, RepackOptions,
     SyntheticGgufSpec,
@@ -265,5 +268,83 @@ mod tests {
 
         let _ = std::fs::remove_file(&gguf);
         let _ = std::fs::remove_file(&emoe);
+    }
+
+    #[test]
+    fn enforces_4kib_alignment_across_writer_and_reader() {
+        let bad_p = tmp_path("unaligned-writer.emoe");
+        let mut cfg = EmoeHeaderConfig::new("align-test", 1, 2, 1, 64, 64, QuantType::Q4_0);
+        cfg.alignment = 2048;
+        assert!(matches!(
+            EmoeWriter::create(&bad_p, cfg.clone()),
+            Err(FormatError::AlignmentError(_))
+        ));
+        cfg.alignment = 6144; // non-power-of-two
+        assert!(matches!(
+            EmoeWriter::create(&bad_p, cfg),
+            Err(FormatError::AlignmentError(_))
+        ));
+
+        // Valid 4096 B archive: test validate_direct_io_slab and unaligned buffer rejection.
+        let p = tmp_path("aligned-direct.emoe");
+        let mut ok_cfg = EmoeHeaderConfig::new("align-ok", 1, 2, 1, 64, 64, QuantType::Q4_0);
+        ok_cfg.alignment = DEFAULT_ALIGNMENT;
+        let mut w = EmoeWriter::create(&p, ok_cfg).expect("create");
+        // Write two non-4KiB payloads exercising the reusable zero pad buffer.
+        w.write_slab(0, 0, QuantType::Q4_0 as u32, 0x7, &[0xAAu8; 5000])
+            .expect("s0");
+        w.write_slab(0, 1, QuantType::Q4_0 as u32, 0x7, &[0xBBu8; 17])
+            .expect("s1");
+        let _ = w.finish().expect("finish");
+
+        let reader = EmoeReader::open(&p).expect("open");
+        let s0 = *reader.slab(0, 0).expect("s0");
+        let s1 = *reader.slab(0, 1).expect("s1");
+        assert!(is_aligned(s0.file_offset, 4096));
+        assert!(is_aligned(s0.padded_bytes, 4096));
+        assert_eq!(s0.padded_bytes, 8192);
+        assert!(is_aligned(s1.file_offset, 4096));
+        assert_eq!(s1.padded_bytes, 4096);
+        assert!(reader.validate_direct_io_slab(&s0).is_ok());
+
+        // Reject unaligned offset and length on synthetic SlabEntry.
+        let mut bad_off = s0;
+        bad_off.file_offset += 512;
+        assert!(matches!(
+            reader.validate_direct_io_slab(&bad_off),
+            Err(FormatError::AlignmentError(_))
+        ));
+        let mut bad_len = s0;
+        bad_len.padded_bytes = 5000;
+        assert!(matches!(
+            reader.validate_direct_io_slab(&bad_len),
+            Err(FormatError::AlignmentError(_))
+        ));
+
+        // Verify read_slab_direct_aligned rejects an unaligned slice pointer or too-small buffer.
+        let mut backing = vec![0u8; 16384];
+        let base_off = (4096 - (backing.as_ptr() as usize % 4096)) % 4096;
+        let unaligned_slice = &mut backing[base_off + 1..base_off + 1 + 8192];
+        assert!(matches!(
+            reader.read_slab_direct_aligned(0, 0, unaligned_slice),
+            Err(FormatError::AlignmentError(_))
+        ));
+        let aligned_small = &mut backing[base_off..base_off + 4096];
+        assert!(matches!(
+            reader.read_slab_direct_aligned(0, 0, aligned_small),
+            Err(FormatError::AlignmentError(_))
+        ));
+        let aligned_ok = &mut backing[base_off..base_off + 8192];
+        assert_eq!(
+            reader
+                .read_slab_direct_aligned(0, 0, aligned_ok)
+                .expect("aligned read"),
+            8192
+        );
+        assert_eq!(&aligned_ok[..5000], &[0xAAu8; 5000]);
+        assert_eq!(&aligned_ok[5000..8192], &[0u8; 3192]);
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&bad_p);
     }
 }

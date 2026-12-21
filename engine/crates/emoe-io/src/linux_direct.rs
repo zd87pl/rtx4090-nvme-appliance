@@ -44,7 +44,10 @@ struct DirectJob {
 
 #[cfg(target_os = "linux")]
 struct DirectQueue {
+    staged: VecDeque<DirectJob>,
     jobs: VecDeque<DirectJob>,
+    /// Total requests already submitted to `jobs` or actively executing on workers.
+    /// Does NOT double-count `jobs.len()`.
     inflight: usize,
     shutdown: bool,
 }
@@ -107,6 +110,7 @@ impl LinuxDirectIoBackend {
         let max_queue = queue_depth.max(worker_count);
         let queue = Arc::new((
             Mutex::new(DirectQueue {
+                staged: VecDeque::with_capacity(max_queue),
                 jobs: VecDeque::with_capacity(max_queue),
                 inflight: 0,
                 shutdown: false,
@@ -240,12 +244,15 @@ impl IoBackend for LinuxDirectIoBackend {
                 "read_len exceeds buffer capacity".into(),
             ));
         }
+        if self.direct_active {
+            req.validate_direct_io(dst)?;
+        }
         let (lock, cv) = &*self.queue;
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
         if st.shutdown {
             return Err(IoError::Closed);
         }
-        if st.jobs.len() + st.inflight >= self.max_queue {
+        if st.staged.len() + st.inflight >= self.max_queue {
             return Err(IoError::QueueFull);
         }
         st.jobs.push_back(DirectJob {
@@ -256,6 +263,55 @@ impl IoBackend for LinuxDirectIoBackend {
         st.inflight += 1;
         cv.notify_one();
         Ok(())
+    }
+
+    unsafe fn queue_read(&self, req: IoRequest, dst: *mut u8, cap: usize) -> Result<(), IoError> {
+        if req.read_len > cap {
+            return Err(IoError::InvalidArgument(
+                "read_len exceeds buffer capacity".into(),
+            ));
+        }
+        if self.direct_active {
+            req.validate_direct_io(dst)?;
+        }
+        let (lock, _) = &*self.queue;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return Err(IoError::Closed);
+        }
+        if st.staged.len() + st.inflight >= self.max_queue {
+            return Err(IoError::QueueFull);
+        }
+        st.staged.push_back(DirectJob {
+            req,
+            dst: dst as usize,
+            cap,
+        });
+        Ok(())
+    }
+
+    fn flush_submit(&self) -> Result<usize, IoError> {
+        let (lock, cv) = &*self.queue;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutdown {
+            return Err(IoError::Closed);
+        }
+        let mut moved = 0usize;
+        while let Some(job) = st.staged.pop_front() {
+            st.jobs.push_back(job);
+            st.inflight += 1;
+            moved += 1;
+        }
+        if moved > 0 {
+            cv.notify_all();
+        }
+        Ok(moved)
+    }
+
+    fn pending_count(&self) -> usize {
+        let (lock, _) = &*self.queue;
+        let st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        st.staged.len() + st.inflight
     }
 
     fn poll(&self, max: usize, out: &mut Vec<IoCompletion>) -> usize {

@@ -152,6 +152,18 @@ extern "C" {
         ms_out: *mut f32,
     ) -> i32;
     fn emoe_cuda_stream_sync(ctx: *mut OpaqueCtx, stream_id: u32) -> i32;
+    fn emoe_cuda_record_sync_event(ctx: *mut OpaqueCtx, stream_id: u32, sync_event_id: u32)
+        -> i32;
+    fn emoe_cuda_stream_wait_sync_event(
+        ctx: *mut OpaqueCtx,
+        stream_id: u32,
+        sync_event_id: u32,
+    ) -> i32;
+    fn emoe_cuda_sync_event_query(
+        ctx: *mut OpaqueCtx,
+        sync_event_id: u32,
+        ready_out: *mut u32,
+    ) -> i32;
     fn emoe_cuda_moe_gemv_q4_0(
         ctx: *mut OpaqueCtx,
         stream_id: u32,
@@ -400,6 +412,47 @@ impl CudaContext {
         }
     }
 
+    /// Record a partitioned sync-only event (`cudaEventDisableTiming`).
+    pub fn record_sync_event(&self, stream_id: u32, sync_event_id: u32) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_record_sync_event(self.ptr.as_ptr(), stream_id, sync_event_id)
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Make `stream_id` wait on a previously recorded sync-only event without stalling host CPU.
+    pub fn stream_wait_sync_event(
+        &self,
+        stream_id: u32,
+        sync_event_id: u32,
+    ) -> Result<(), CudaStatus> {
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_stream_wait_sync_event(self.ptr.as_ptr(), stream_id, sync_event_id)
+        });
+        if st == CudaStatus::Ok {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Non-polling readiness query over a partitioned sync-only event.
+    pub fn sync_event_query(&self, sync_event_id: u32) -> Result<bool, CudaStatus> {
+        let mut ready = 0u32;
+        let st = CudaStatus::from_raw(unsafe {
+            emoe_cuda_sync_event_query(self.ptr.as_ptr(), sync_event_id, &mut ready)
+        });
+        if st == CudaStatus::Ok {
+            Ok(ready != 0)
+        } else {
+            Err(st)
+        }
+    }
+
     /// Run quantized Q4_0 MoE GEMV on device buffers.
     ///
     /// # Safety
@@ -508,6 +561,10 @@ mod tests {
         ctx.record_event(0, 1).expect("ev1");
         let elapsed = ctx.event_elapsed_ms(0, 1).expect("elapsed");
         assert!(elapsed >= 0.0);
+
+        ctx.record_sync_event(0, 0).expect("sync ev");
+        ctx.stream_wait_sync_event(1, 0).expect("wait sync ev");
+        assert!(ctx.sync_event_query(0).expect("query sync ev"));
 
         let mut out = [0u8; 8];
         unsafe {

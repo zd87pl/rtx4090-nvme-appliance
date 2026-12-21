@@ -4,6 +4,7 @@ members = [
     "crates/emoe-format",
     "crates/emoe-io",
     "crates/emoe-cache",
+    "crates/emoe-kv",
     "crates/emoe-prefetch",
     "crates/emoe-speculative",
     "crates/emoe-cuda-ffi",

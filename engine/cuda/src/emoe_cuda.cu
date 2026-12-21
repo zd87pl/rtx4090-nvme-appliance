@@ -17,8 +17,12 @@ struct emoe_cuda_ctx {
     int device_id;
     uint32_t num_streams;
     cudaStream_t *streams;
+    /* Timing-enabled events for emoe_cuda_record_event / emoe_cuda_event_elapsed_ms. */
     cudaEvent_t events[EMOE_CUDA_MAX_EVENTS];
     uint8_t event_recorded[EMOE_CUDA_MAX_EVENTS];
+    /* Partitioned sync-only events created with cudaEventDisableTiming. */
+    cudaEvent_t sync_events[EMOE_CUDA_MAX_EVENTS];
+    uint8_t sync_event_recorded[EMOE_CUDA_MAX_EVENTS];
 };
 
 static emoe_status_t map_cuda_err(cudaError_t err) {
@@ -238,6 +242,24 @@ emoe_status_t emoe_cuda_init(int device_id, uint32_t num_streams, emoe_cuda_ctx_
         }
     }
 
+    for (uint32_t i = 0; i < EMOE_CUDA_MAX_EVENTS; ++i) {
+        err = cudaEventCreateWithFlags(&ctx->sync_events[i], cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            for (uint32_t j = 0; j < i; ++j) {
+                cudaEventDestroy(ctx->sync_events[j]);
+            }
+            for (uint32_t j = 0; j < EMOE_CUDA_MAX_EVENTS; ++j) {
+                cudaEventDestroy(ctx->events[j]);
+            }
+            for (uint32_t j = 0; j < num_streams; ++j) {
+                cudaStreamDestroy(ctx->streams[j]);
+            }
+            free(ctx->streams);
+            free(ctx);
+            return map_cuda_err(err);
+        }
+    }
+
     *out = ctx;
     return EMOE_OK;
 }
@@ -248,6 +270,7 @@ void emoe_cuda_destroy(emoe_cuda_ctx_t *ctx) {
     }
     (void)cudaSetDevice(ctx->device_id);
     for (uint32_t i = 0; i < EMOE_CUDA_MAX_EVENTS; ++i) {
+        cudaEventDestroy(ctx->sync_events[i]);
         cudaEventDestroy(ctx->events[i]);
     }
     for (uint32_t i = 0; i < ctx->num_streams; ++i) {
@@ -315,7 +338,11 @@ emoe_status_t emoe_cuda_memcpy_h2d_async(
     if (bytes == 0u) {
         return EMOE_OK;
     }
-    cudaError_t err = cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, ctx->streams[stream_id]);
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, ctx->streams[stream_id]);
     return map_cuda_err(err);
 }
 
@@ -332,7 +359,11 @@ emoe_status_t emoe_cuda_memcpy_d2h_async(
     if (bytes == 0u) {
         return EMOE_OK;
     }
-    cudaError_t err = cudaMemcpyAsync(h_dst, d_src, bytes, cudaMemcpyDeviceToHost, ctx->streams[stream_id]);
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaMemcpyAsync(h_dst, d_src, bytes, cudaMemcpyDeviceToHost, ctx->streams[stream_id]);
     return map_cuda_err(err);
 }
 
@@ -344,7 +375,11 @@ emoe_status_t emoe_cuda_record_event(
     if (!ctx || stream_id >= ctx->num_streams || event_id >= EMOE_CUDA_MAX_EVENTS) {
         return EMOE_ERR_INVALID_ARG;
     }
-    cudaError_t err = cudaEventRecord(ctx->events[event_id], ctx->streams[stream_id]);
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaEventRecord(ctx->events[event_id], ctx->streams[stream_id]);
     if (err == cudaSuccess) {
         ctx->event_recorded[event_id] = 1u;
     }
@@ -363,7 +398,11 @@ emoe_status_t emoe_cuda_event_elapsed_ms(
     if (!ctx->event_recorded[start_ev] || !ctx->event_recorded[end_ev]) {
         return EMOE_ERR_INVALID_ARG;
     }
-    cudaError_t err = cudaEventSynchronize(ctx->events[end_ev]);
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaEventSynchronize(ctx->events[end_ev]);
     if (err != cudaSuccess) {
         return map_cuda_err(err);
     }
@@ -375,7 +414,75 @@ emoe_status_t emoe_cuda_stream_sync(emoe_cuda_ctx_t *ctx, uint32_t stream_id) {
     if (!ctx || stream_id >= ctx->num_streams) {
         return EMOE_ERR_INVALID_ARG;
     }
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
     return map_cuda_err(cudaStreamSynchronize(ctx->streams[stream_id]));
+}
+
+emoe_status_t emoe_cuda_record_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+) {
+    if (!ctx || stream_id >= ctx->num_streams || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaEventRecord(ctx->sync_events[sync_event_id], ctx->streams[stream_id]);
+    if (err == cudaSuccess) {
+        ctx->sync_event_recorded[sync_event_id] = 1u;
+    }
+    return map_cuda_err(err);
+}
+
+emoe_status_t emoe_cuda_stream_wait_sync_event(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t stream_id,
+    uint32_t sync_event_id
+) {
+    if (!ctx || stream_id >= ctx->num_streams || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    if (!ctx->sync_event_recorded[sync_event_id]) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    return map_cuda_err(cudaStreamWaitEvent(ctx->streams[stream_id], ctx->sync_events[sync_event_id], 0u));
+}
+
+emoe_status_t emoe_cuda_sync_event_query(
+    emoe_cuda_ctx_t *ctx,
+    uint32_t sync_event_id,
+    uint32_t *ready_out
+) {
+    if (!ctx || !ready_out || sync_event_id >= EMOE_CUDA_MAX_EVENTS) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    if (!ctx->sync_event_recorded[sync_event_id]) {
+        return EMOE_ERR_INVALID_ARG;
+    }
+    *ready_out = 0u;
+    cudaError_t err = cudaSetDevice(ctx->device_id);
+    if (err != cudaSuccess) {
+        return map_cuda_err(err);
+    }
+    err = cudaEventQuery(ctx->sync_events[sync_event_id]);
+    if (err == cudaSuccess) {
+        *ready_out = 1u;
+        return EMOE_OK;
+    }
+    if (err == cudaErrorNotReady) {
+        return EMOE_OK;
+    }
+    return map_cuda_err(err);
 }
 
 emoe_status_t emoe_cuda_moe_gemv_q4_0(

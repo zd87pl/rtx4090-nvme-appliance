@@ -1,6 +1,141 @@
-//! Tier eviction metadata: hybrid LRU + decayed-frequency pinning (VRAM) and SLRU (RAM).
+//! Tier eviction metadata: hybrid LRU + decayed-frequency pinning (VRAM), SLRU (RAM),
+//! and an O(1) index-backed intrusive doubly-linked LRU list.
+
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use crate::types::ExpertId;
+
+#[derive(Debug, Clone)]
+struct LruNode<K> {
+    key: K,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe O(1) intrusive doubly-linked exact-LRU list (head = LRU, tail = MRU).
+#[derive(Debug, Clone)]
+pub(crate) struct IntrusiveLru<K: Eq + Hash + Copy> {
+    nodes: Vec<LruNode<K>>,
+    free: Vec<usize>,
+    map: HashMap<K, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + Hash + Copy> Default for IntrusiveLru<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash + Copy> IntrusiveLru<K> {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            map: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Insert `key` at the MRU tail, or move it to MRU if already present. O(1).
+    pub fn push_mru(&mut self, key: K) {
+        if let Some(&idx) = self.map.get(&key) {
+            self.move_to_tail(idx);
+            return;
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = LruNode {
+                key,
+                prev: self.tail,
+                next: None,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(LruNode {
+                key,
+                prev: self.tail,
+                next: None,
+            });
+            slot
+        };
+        if let Some(t) = self.tail {
+            self.nodes[t].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.map.insert(key, idx);
+    }
+
+    /// Remove `key` if present. O(1).
+    pub fn remove(&mut self, key: &K) -> bool {
+        let Some(idx) = self.map.remove(key) else {
+            return false;
+        };
+        self.unlink(idx);
+        self.free.push(idx);
+        true
+    }
+
+    /// Pop and return the least-recently-used key. O(1).
+    pub fn pop_lru(&mut self) -> Option<K> {
+        let idx = self.head?;
+        let key = self.nodes[idx].key;
+        self.map.remove(&key);
+        self.unlink(idx);
+        self.free.push(idx);
+        Some(key)
+    }
+
+    /// Iterate keys from least-recently-used (head) to most-recently-used (tail).
+    pub fn iter_lru_to_mru(&self) -> impl Iterator<Item = K> + '_ {
+        let mut cur = self.head;
+        std::iter::from_fn(move || {
+            let idx = cur?;
+            cur = self.nodes[idx].next;
+            Some(self.nodes[idx].key)
+        })
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = None;
+        if let Some(t) = self.tail {
+            self.nodes[t].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct VramEntry {
@@ -76,6 +211,7 @@ pub(crate) fn select_vram_victim<'a>(
     }
 }
 
+#[cfg(test)]
 fn insert_lru_tail(
     tail: &mut [(ExpertId, u64, f64); RAM_EVICT_SAMPLE_K],
     len: &mut usize,
@@ -97,6 +233,7 @@ fn insert_lru_tail(
     }
 }
 
+#[cfg(test)]
 fn pick_tail_victim(
     tail: &[(ExpertId, u64, f64); RAM_EVICT_SAMPLE_K],
     len: usize,
@@ -115,6 +252,7 @@ fn pick_tail_victim(
 /// compares up to `RAM_EVICT_SAMPLE_K` oldest (LRU-tail) candidates in the probationary segment
 /// and evicts the one with the lowest decayed access frequency (ties broken by oldest tick).
 /// Falls back to the protected segment only if no probationary candidate is eligible.
+#[cfg(test)]
 pub(crate) fn select_ram_victim<'a>(
     entries: impl Iterator<Item = (&'a ExpertId, &'a RamEntry)>,
 ) -> Option<ExpertId> {

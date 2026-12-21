@@ -1,0 +1,10 @@
+[package]
+name = "emoe-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "MFlashKV-inspired 4 KiB page-aligned (.ekv), prefill-warmed exact-LRU KV cache tiering for 100K+ token multi-turn sessions"
+
+[lints]
+workspace = true

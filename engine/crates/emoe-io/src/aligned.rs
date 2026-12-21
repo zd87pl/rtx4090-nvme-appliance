@@ -110,6 +110,23 @@ impl AlignedBuf {
         self.len == 0 || (self.ptr.as_ptr() as usize) % self.align == 0
     }
 
+    /// Assert 4 KiB page alignment for both pointer and byte length (required for `O_DIRECT`).
+    pub fn validate_page_aligned(&self) -> Result<(), IoError> {
+        if self.len % PAGE_ALIGN != 0 {
+            return Err(IoError::InvalidArgument(format!(
+                "buffer length {} is not a multiple of PAGE_ALIGN ({PAGE_ALIGN})",
+                self.len
+            )));
+        }
+        if self.len > 0 && (self.ptr.as_ptr() as usize) % PAGE_ALIGN != 0 {
+            return Err(IoError::InvalidArgument(format!(
+                "buffer pointer {:p} is not aligned to PAGE_ALIGN ({PAGE_ALIGN})",
+                self.ptr.as_ptr()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
