@@ -14,6 +14,12 @@ pub struct IoMeasurement {
     pub samples: usize,
     pub bytes_read: u64,
     pub elapsed_ms: f64,
+    pub measured_bytes_per_s: f64,
+    /// Decimal SI MB/s (`bytes / 1e6 / s`).
+    pub measured_mb_s_decimal: f64,
+    /// Binary MiB/s (`bytes / 2^20 / s`).
+    pub measured_mib_s: f64,
+    /// Alias matching `measured_mb_s_decimal` (decimal SI MB/s).
     pub measured_mb_s: f64,
 }
 
@@ -25,6 +31,9 @@ impl IoMeasurement {
             samples: 0,
             bytes_read: 0,
             elapsed_ms: 0.0,
+            measured_bytes_per_s: 0.0,
+            measured_mb_s_decimal: 0.0,
+            measured_mib_s: 0.0,
             measured_mb_s: 0.0,
         }
     }
@@ -48,10 +57,31 @@ pub struct SimReport {
     pub nvme_bw_gbps: f64,
     pub pcie_bw_gbps: f64,
     pub vram_bw_gbps: f64,
+    pub total_elapsed_s: f64,
     pub ttft_ms: f64,
     pub prefill_tok_s: f64,
     pub decode_tok_s: f64,
+    /// Byte-exact NVMe throughput in bytes/sec across demand + prefetch reads.
+    pub nvme_bytes_per_s: f64,
+    /// Decimal SI NVMe throughput (`nvme_bytes_per_s / 1e6`).
+    pub nvme_throughput_mb_s_decimal: f64,
+    /// Binary NVMe throughput (`nvme_bytes_per_s / 2^20`).
+    pub nvme_throughput_mib_s: f64,
+    /// Standardized decimal SI MB/s (`== nvme_throughput_mb_s_decimal`).
     pub nvme_throughput_mb_s: f64,
+    /// Byte-exact PCIe H2D upload throughput in bytes/sec.
+    pub pcie_h2d_bytes_per_s: f64,
+    pub pcie_h2d_throughput_mb_s_decimal: f64,
+    pub pcie_h2d_throughput_mib_s: f64,
+    pub nvme_queue_pressure_mean: f64,
+    pub nvme_queue_pressure_max: f64,
+    pub nvme_bus_busy_ms: f64,
+    pub pcie_bus_busy_ms: f64,
+    pub p99_layer_stall_us: f64,
+    pub max_layer_stall_us: f64,
+    pub mean_layer_stall_us: f64,
+    pub max_token_layer_misses: u64,
+    pub lookahead_window: usize,
     pub cache: CacheStats,
     pub prefetch: PrefetchStats,
     pub speculative: ComparisonReport,
@@ -87,8 +117,15 @@ impl SimReport {
         ));
         s.push_str("\nThroughput:\n");
         s.push_str(&format!(
-            "  Decode tok/s:       {:.2}\n  TTFT (ms):          {:.2}\n  NVMe throughput:    {:.1} MB/s\n",
-            self.decode_tok_s, self.ttft_ms, self.nvme_throughput_mb_s
+            "  Decode tok/s:       {:.2}\n  TTFT (ms):          {:.2}\n  NVMe throughput:    {:.1} MB/s ({:.1} MiB/s)\n  PCIe H2D:           {:.1} MB/s ({:.1} MiB/s)\n  NVMe queue press.:  mean {:.2} | max {:.2}\n",
+            self.decode_tok_s,
+            self.ttft_ms,
+            self.nvme_throughput_mb_s_decimal,
+            self.nvme_throughput_mib_s,
+            self.pcie_h2d_throughput_mb_s_decimal,
+            self.pcie_h2d_throughput_mib_s,
+            self.nvme_queue_pressure_mean,
+            self.nvme_queue_pressure_max
         ));
         s.push_str("\n3-Tier Expert Cache:\n");
         s.push_str(&format!(
@@ -107,6 +144,20 @@ impl SimReport {
             self.cache.nvme_miss_rate() * 100.0
         ));
         s.push_str(&format!(
+            "  NVMe bytes:         demand {} | prefetch {} ({:.1}% prefetch)\n",
+            self.cache.bytes_read_nvme_demand,
+            self.cache.bytes_read_nvme_prefetch,
+            self.cache.nvme_prefetch_byte_fraction() * 100.0
+        ));
+        s.push_str(&format!(
+            "  Worst layer:        {:?} (miss {:.1}%, max_misses={}) | stall p99={:.1}us max={:.1}us\n",
+            self.cache.worst_layer_id,
+            self.cache.worst_layer_miss_rate * 100.0,
+            self.cache.max_layer_misses,
+            self.p99_layer_stall_us,
+            self.max_layer_stall_us
+        ));
+        s.push_str(&format!(
             "  Promotions:         NVMe->RAM {} | RAM->VRAM {} | NVMe->VRAM {}\n",
             self.cache.promotions_nvme_to_ram,
             self.cache.promotions_ram_to_vram,
@@ -122,14 +173,15 @@ impl SimReport {
         ));
         s.push_str("\nLookahead Prefetcher:\n");
         s.push_str(&format!(
-            "  Issued:             NVMe {} | H2D {}\n",
-            self.prefetch.issued_nvme, self.prefetch.issued_h2d
+            "  Issued (W={}):       NVMe {} | H2D {}\n",
+            self.lookahead_window, self.prefetch.issued_nvme, self.prefetch.issued_h2d
         ));
         s.push_str(&format!(
-            "  Outcomes:           useful {} | late {} | wasted {} | accuracy {:.1}% | coverage {:.1}%\n",
+            "  Outcomes:           useful {} | late {} | wasted {} | expired {} | accuracy {:.1}% | coverage {:.1}%\n",
             self.prefetch.useful_hits,
             self.prefetch.late_hits,
             self.prefetch.wasted_prefetches,
+            self.prefetch.expired_inflight,
             self.prefetch.accuracy() * 100.0,
             self.prefetch.coverage() * 100.0
         ));
@@ -159,12 +211,13 @@ impl SimReport {
         ));
         if self.io_measurement.enabled {
             s.push_str(&format!(
-                "\nMeasured Local .emoe I/O ({}): {} slabs, {:.2} MiB in {:.2} ms ({:.1} MB/s)\n",
+                "\nMeasured Local .emoe I/O ({}): {} slabs, {:.2} MiB in {:.2} ms ({:.1} MB/s, {:.1} MiB/s)\n",
                 self.io_measurement.backend,
                 self.io_measurement.samples,
                 self.io_measurement.bytes_read as f64 / (1024.0 * 1024.0),
                 self.io_measurement.elapsed_ms,
-                self.io_measurement.measured_mb_s
+                self.io_measurement.measured_mb_s_decimal,
+                self.io_measurement.measured_mib_s
             ));
         }
         if let Some(ref st) = self.staging {
@@ -199,16 +252,65 @@ impl SimReport {
         j.kv_u64("num_experts", u64::from(self.num_experts));
         j.kv_u64("top_k", u64::from(self.top_k));
         j.kv_u64("sim_slab_bytes", self.sim_slab_bytes);
+        j.kv_f64("total_elapsed_s", self.total_elapsed_s);
         j.kv_f64("ttft_ms", self.ttft_ms);
         j.kv_f64("prefill_tok_s", self.prefill_tok_s);
         j.kv_f64("decode_tok_s", self.decode_tok_s);
+        j.kv_f64("nvme_bytes_per_s", self.nvme_bytes_per_s);
+        j.kv_f64(
+            "nvme_throughput_mb_s_decimal",
+            self.nvme_throughput_mb_s_decimal,
+        );
+        j.kv_f64("nvme_throughput_mib_s", self.nvme_throughput_mib_s);
         j.kv_f64("nvme_throughput_mb_s", self.nvme_throughput_mb_s);
+        j.kv_f64("pcie_h2d_bytes_per_s", self.pcie_h2d_bytes_per_s);
+        j.kv_f64(
+            "pcie_h2d_throughput_mb_s_decimal",
+            self.pcie_h2d_throughput_mb_s_decimal,
+        );
+        j.kv_f64(
+            "pcie_h2d_throughput_mib_s",
+            self.pcie_h2d_throughput_mib_s,
+        );
         j.kv_f64("vram_hit_rate", self.cache.vram_hit_rate());
         j.kv_f64("ram_hit_rate", self.cache.ram_hit_rate());
         j.kv_f64("nvme_miss_rate", self.cache.nvme_miss_rate());
+        j.kv_u64_opt("worst_layer_id", self.cache.worst_layer_id.map(u64::from));
+        j.kv_f64("worst_layer_miss_rate", self.cache.worst_layer_miss_rate);
+        j.kv_f64("p99_layer_stall_us", self.p99_layer_stall_us);
+        j.kv_f64("max_layer_stall_us", self.max_layer_stall_us);
+        j.kv_f64("mean_layer_stall_us", self.mean_layer_stall_us);
+
+        j.key("io");
+        j.begin_obj();
+        j.kv_f64("nvme_bytes_per_s", self.nvme_bytes_per_s);
+        j.kv_f64(
+            "nvme_throughput_mb_s_decimal",
+            self.nvme_throughput_mb_s_decimal,
+        );
+        j.kv_f64("nvme_throughput_mib_s", self.nvme_throughput_mib_s);
+        j.kv_f64("nvme_throughput_mb_s", self.nvme_throughput_mb_s);
+        j.kv_f64("pcie_h2d_bytes_per_s", self.pcie_h2d_bytes_per_s);
+        j.kv_f64(
+            "pcie_h2d_throughput_mb_s_decimal",
+            self.pcie_h2d_throughput_mb_s_decimal,
+        );
+        j.kv_f64(
+            "pcie_h2d_throughput_mib_s",
+            self.pcie_h2d_throughput_mib_s,
+        );
+        j.kv_f64("nvme_queue_pressure_mean", self.nvme_queue_pressure_mean);
+        j.kv_f64("nvme_queue_pressure_max", self.nvme_queue_pressure_max);
+        j.kv_f64("nvme_bus_busy_ms", self.nvme_bus_busy_ms);
+        j.kv_f64("pcie_bus_busy_ms", self.pcie_bus_busy_ms);
+        j.kv_f64("nvme_bw_gbps", self.nvme_bw_gbps);
+        j.kv_f64("pcie_bw_gbps", self.pcie_bw_gbps);
+        j.kv_f64("vram_bw_gbps", self.vram_bw_gbps);
+        j.end_obj();
 
         j.key("cache");
         j.begin_obj();
+        j.kv_u64("total_requests", self.cache.total_requests);
         j.kv_u64("vram_hits", self.cache.vram_hits);
         j.kv_u64("ram_hits", self.cache.ram_hits);
         j.kv_u64("nvme_misses", self.cache.nvme_misses);
@@ -230,18 +332,77 @@ impl SimReport {
             self.cache.pinned_experts_count as u64,
         );
         j.kv_u64("bytes_read_nvme", self.cache.bytes_read_nvme);
+        j.kv_u64("bytes_read_nvme_demand", self.cache.bytes_read_nvme_demand);
+        j.kv_u64(
+            "bytes_read_nvme_prefetch",
+            self.cache.bytes_read_nvme_prefetch,
+        );
+        j.kv_u64("nvme_prefetch_reads", self.cache.nvme_prefetch_reads);
+        j.kv_f64(
+            "nvme_prefetch_byte_fraction",
+            self.cache.nvme_prefetch_byte_fraction(),
+        );
         j.kv_u64("bytes_uploaded_h2d", self.cache.bytes_uploaded_h2d);
         j.kv_u64("zero_copy_hits", self.cache.zero_copy_hits);
+        j.kv_u64("vram_used_bytes", self.cache.vram_used_bytes);
+        j.kv_u64("vram_pinned_bytes", self.cache.vram_pinned_bytes);
+        j.kv_u64("ram_used_bytes", self.cache.ram_used_bytes);
+        j.kv_u64("ram_protected_bytes", self.cache.ram_protected_bytes);
+        j.kv_u64("decay_epochs", self.cache.decay_epochs);
+        j.kv_u64(
+            "tail_stall_evictions_avoided",
+            self.cache.tail_stall_evictions_avoided,
+        );
         j.kv_f64("avg_fetch_latency_us", self.cache.avg_fetch_latency_us());
+        j.kv_u64("total_layer_count", self.cache.total_layer_count as u64);
+        j.kv_u64("max_layer_misses", self.cache.max_layer_misses);
+        j.kv_u64("max_token_layer_misses", self.max_token_layer_misses);
+        j.kv_u64_opt("worst_layer_id", self.cache.worst_layer_id.map(u64::from));
+        j.kv_f64("worst_layer_miss_rate", self.cache.worst_layer_miss_rate);
+        j.kv_f64("p99_layer_stall_us", self.p99_layer_stall_us);
+        j.kv_f64("max_layer_stall_us", self.max_layer_stall_us);
+        j.kv_f64("mean_layer_stall_us", self.mean_layer_stall_us);
+        j.key("layer_hits");
+        j.begin_arr();
+        for &v in &self.cache.layer_hits {
+            j.push_u64(v);
+        }
+        j.end_arr();
+        j.key("layer_vram_hits");
+        j.begin_arr();
+        for &v in &self.cache.layer_vram_hits {
+            j.push_u64(v);
+        }
+        j.end_arr();
+        j.key("layer_ram_hits");
+        j.begin_arr();
+        for &v in &self.cache.layer_ram_hits {
+            j.push_u64(v);
+        }
+        j.end_arr();
+        j.key("layer_misses");
+        j.begin_arr();
+        for &v in &self.cache.layer_misses {
+            j.push_u64(v);
+        }
+        j.end_arr();
+        j.key("layer_miss_rates");
+        j.begin_arr();
+        for l in 0..self.cache.layer_hits.len() {
+            j.push_f64(self.cache.layer_miss_rate(l as u32));
+        }
+        j.end_arr();
         j.end_obj();
 
         j.key("prefetch");
         j.begin_obj();
+        j.kv_u64("lookahead_window", self.lookahead_window as u64);
         j.kv_u64("issued_nvme", self.prefetch.issued_nvme);
         j.kv_u64("issued_h2d", self.prefetch.issued_h2d);
         j.kv_u64("useful_hits", self.prefetch.useful_hits);
         j.kv_u64("late_hits", self.prefetch.late_hits);
         j.kv_u64("wasted_prefetches", self.prefetch.wasted_prefetches);
+        j.kv_u64("expired_inflight", self.prefetch.expired_inflight);
         j.kv_u64("skipped_resident", self.prefetch.skipped_resident);
         j.kv_u64("skipped_low_conf", self.prefetch.skipped_low_conf);
         j.kv_u64("skipped_queue_full", self.prefetch.skipped_queue_full);
@@ -280,6 +441,12 @@ impl SimReport {
         j.kv_u64("samples", self.io_measurement.samples as u64);
         j.kv_u64("bytes_read", self.io_measurement.bytes_read);
         j.kv_f64("elapsed_ms", self.io_measurement.elapsed_ms);
+        j.kv_f64("measured_bytes_per_s", self.io_measurement.measured_bytes_per_s);
+        j.kv_f64(
+            "measured_mb_s_decimal",
+            self.io_measurement.measured_mb_s_decimal,
+        );
+        j.kv_f64("measured_mib_s", self.io_measurement.measured_mib_s);
         j.kv_f64("measured_mb_s", self.io_measurement.measured_mb_s);
         j.end_obj();
 

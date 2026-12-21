@@ -63,6 +63,7 @@ pub struct SimConfig {
     pub sim_slab_bytes: u64,
     pub staging_bytes: usize,
     pub enable_prefetch: bool,
+    pub lookahead_window: usize,
     pub enable_real_io: bool,
     pub seed: u64,
     /// Optional path to a calibrated [`HardwareProfile`] JSON file (opt-in; `None` keeps exact default constants).
@@ -94,6 +95,7 @@ impl Default for SimConfig {
             sim_slab_bytes: 8 * 1024 * 1024,
             staging_bytes: 64 * 1024 * 1024,
             enable_prefetch: true,
+            lookahead_window: 2,
             enable_real_io: true,
             seed: 42,
             hw_profile_path: None,

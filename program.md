@@ -23,4 +23,6 @@ Maximize the composite 3-tier MoE engine throughput score (`METRIC`, geometric m
 - `tools/**`
 - `engine/crates/emoe-sim/**`
 - `engine/crates/emoe-cli/**`
+- `engine/cuda/**`
+- `engine/crates/emoe-cuda-ffi/**`
 - `appliance/**`
