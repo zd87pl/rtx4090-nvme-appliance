@@ -12,11 +12,22 @@ use emoe_prefetch::{
 };
 use emoe_speculative::{compare_strategies, CostParams, GateConfig, TraceStep};
 
-use crate::config::SimConfig;
+use crate::config::{SimConfig, WorkloadKind};
+use crate::hw_profile::HardwareProfile;
 use crate::report::{IoMeasurement, SimReport};
-use crate::workload::generate_trace;
+use crate::trace::load_router_trace;
+use crate::workload::{generate_trace, RoutingTrace};
 
 pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
+    let resolved_profile: Option<HardwareProfile> = if let Some(ref p) = cfg.hw_profile {
+        p.validate()?;
+        Some(p.clone())
+    } else if let Some(ref path) = cfg.hw_profile_path {
+        Some(HardwareProfile::from_json_file(path)?)
+    } else {
+        None
+    };
+
     let mut num_layers = cfg.num_layers;
     let mut num_experts = cfg.num_experts;
     let mut top_k = cfg.top_k;
@@ -90,6 +101,66 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         }
     }
 
+    let use_trace = cfg.trace_path.is_some() || cfg.workload == WorkloadKind::Trace;
+    let effective_workload = if use_trace {
+        WorkloadKind::Trace
+    } else {
+        cfg.workload
+    };
+
+    let (trace, trace_path_str): (RoutingTrace, Option<String>) = if use_trace {
+        let tpath = cfg
+            .trace_path
+            .as_ref()
+            .ok_or_else(|| "workload 'trace' requires --trace <path>".to_string())?;
+        let (bound_l, bound_e) = if cfg.model_path.is_some() {
+            (Some(num_layers), Some(num_experts))
+        } else if let Some((bl, be)) = cfg.trace_bounds {
+            (Some(bl), Some(be))
+        } else {
+            (None, None)
+        };
+        let mut loaded = load_router_trace(tpath, bound_l, bound_e)?;
+        if let Some(limit) = cfg.trace_limit_tokens {
+            if limit == 0 {
+                return Err("trace token limit must be >= 1".into());
+            }
+            if loaded.tokens.len() > limit {
+                loaded.tokens.truncate(limit);
+            }
+        }
+        if cfg.model_path.is_none() {
+            if cfg.trace_bounds.is_none() {
+                num_layers = loaded.num_layers;
+                num_experts = loaded.num_experts;
+                model_name = format!("trace-{}L-{}E", num_layers, num_experts);
+            }
+            top_k = loaded.max_top_k.min(num_experts).max(1);
+        }
+        let priors = seeded_priors.clone();
+        (
+            RoutingTrace {
+                tokens: loaded.tokens,
+                markov_priors: priors,
+            },
+            Some(tpath.display().to_string()),
+        )
+    } else {
+        (
+            generate_trace(
+                effective_workload,
+                cfg.tokens,
+                num_layers,
+                num_experts,
+                top_k,
+                cfg.seed,
+                &seeded_priors,
+            ),
+            None,
+        )
+    };
+    let effective_tokens = trace.tokens.len();
+
     let total_experts = u64::from(num_layers) * u64::from(num_experts);
     let total_model_bytes = total_experts * actual_slab_bytes;
     let vram_budget = ((total_model_bytes as f64) * cfg.vram_ratio.clamp(0.05, 0.95)) as u64;
@@ -120,16 +191,6 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         }
     }
 
-    let trace = generate_trace(
-        cfg.workload,
-        cfg.tokens,
-        num_layers,
-        num_experts,
-        top_k,
-        cfg.seed,
-        &seeded_priors,
-    );
-
     let mut predictor = TransitionMatrixPredictor::new(0.995);
     if !seeded_priors.is_empty() {
         predictor.seed_priors(&seeded_priors);
@@ -145,18 +206,56 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         },
     );
 
-    let gpu_tx = SimulatedGpuTransfer::new(cfg.pcie_bw_gbps, 4.0);
-    let dummy_slab_slice = [0u8; 64]; // transfer model uses src.len(), passed via scaled latency below
+    let (
+        eff_vram_bw_gbps,
+        eff_pcie_bw_gbps,
+        eff_nvme_bw_gbps,
+        t_vram_us,
+        t_pcie_us,
+        t_nvme_us,
+        t_dense_layer_us,
+        hw_profile_name,
+    ) = if let Some(ref prof) = resolved_profile {
+        let vram_bw = prof.vram_bw_gbps;
+        let pcie_bw = prof.pcie_h2d_bw_gbps;
+        let nvme_seq_bw = prof.nvme_seq_bw_gbps;
+        let nvme_rand_bw = prof.nvme_rand_bw_gbps;
+        (
+            vram_bw,
+            pcie_bw,
+            nvme_seq_bw,
+            prof.vram_expert_us + (actual_slab_bytes as f64 / (vram_bw.max(1.0) * 1000.0)),
+            prof.pcie_overhead_us + (actual_slab_bytes as f64 / (pcie_bw.max(1.0) * 1000.0)),
+            prof.nvme_p50_latency_us + (actual_slab_bytes as f64 / (nvme_rand_bw.max(0.1) * 1000.0)),
+            prof.dense_layer_us,
+            Some(prof.profile_name.clone()),
+        )
+    } else {
+        // Default calibrated RTX 4090 per-expert costs in microseconds (1 GB/s = 1000 bytes/us).
+        (
+            cfg.vram_bw_gbps,
+            cfg.pcie_bw_gbps,
+            cfg.nvme_bw_gbps,
+            12.0 + (actual_slab_bytes as f64 / (cfg.vram_bw_gbps.max(1.0) * 1000.0)),
+            4.0 + (actual_slab_bytes as f64 / (cfg.pcie_bw_gbps.max(1.0) * 1000.0)),
+            25.0 + (actual_slab_bytes as f64 / (cfg.nvme_bw_gbps.max(1.0) * 1000.0)),
+            200.0, // attention + norms + router + shared expert (~6.4 ms over 32L)
+            None,
+        )
+    };
 
-    // Calibrated RTX 4090 per-expert costs in microseconds (1 GB/s = 1000 bytes/us).
-    let t_vram_us = 12.0 + (actual_slab_bytes as f64 / (cfg.vram_bw_gbps.max(1.0) * 1000.0));
-    let t_pcie_us = 4.0 + (actual_slab_bytes as f64 / (cfg.pcie_bw_gbps.max(1.0) * 1000.0));
-    let t_nvme_us = 25.0 + (actual_slab_bytes as f64 / (cfg.nvme_bw_gbps.max(1.0) * 1000.0));
-    let t_dense_layer_us = 200.0; // attention + norms + router + shared expert (~6.4 ms over 32L)
+    let gpu_tx = SimulatedGpuTransfer::new(
+        eff_pcie_bw_gbps,
+        resolved_profile
+            .as_ref()
+            .map(|p| p.pcie_overhead_us)
+            .unwrap_or(4.0),
+    );
+    let dummy_slab_slice = [0u8; 64]; // transfer model uses src.len(), passed via scaled latency below
 
     let mut total_decode_us = 0.0f64;
     let mut ttft_ms = 0.0f64;
-    let mut spec_trace = Vec::with_capacity(cfg.tokens);
+    let mut spec_trace = Vec::with_capacity(effective_tokens);
 
     for (tok_idx, layers) in trace.tokens.iter().enumerate() {
         let mut tok_vram = 0u64;
@@ -225,16 +324,17 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         let tot = (tok_vram + tok_ram + tok_nvme).max(1) as f64;
         let pf_delta = prefetcher.stats().useful_hits - pf_useful_before;
         let step_cov = (pf_delta as f64 / tot).clamp(0.0, 0.90);
-        let accept_rate = match cfg.workload {
-            crate::config::WorkloadKind::ZipfMarkov => 0.78,
-            crate::config::WorkloadKind::PhaseShift => {
-                if tok_idx >= cfg.tokens / 2 && tok_idx < cfg.tokens / 2 + 16 {
+        let accept_rate = match effective_workload {
+            WorkloadKind::ZipfMarkov => 0.78,
+            WorkloadKind::PhaseShift => {
+                if tok_idx >= effective_tokens / 2 && tok_idx < effective_tokens / 2 + 16 {
                     0.50
                 } else {
                     0.74
                 }
             }
-            crate::config::WorkloadKind::UniformAdversarial => 0.62,
+            WorkloadKind::UniformAdversarial => 0.62,
+            WorkloadKind::Trace => 0.70, // nominal draft acceptance rate for real router trace replay
         };
         spec_trace.push(TraceStep {
             vram_hit_rate: tok_vram as f64 / tot,
@@ -251,9 +351,9 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
 
     // Enforce physical NVMe link bandwidth ceiling (prefetch reads compete on the same bus).
     let raw_decode_sec = (total_decode_us / 1_000_000.0).max(1e-9);
-    let min_nvme_sec = cache_stats.bytes_read_nvme as f64 / (cfg.nvme_bw_gbps.max(0.1) * 1e9);
+    let min_nvme_sec = cache_stats.bytes_read_nvme as f64 / (eff_nvme_bw_gbps.max(0.1) * 1e9);
     let total_sec = raw_decode_sec.max(min_nvme_sec);
-    let decode_tok_s = cfg.tokens as f64 / total_sec;
+    let decode_tok_s = effective_tokens as f64 / total_sec;
     let nvme_throughput_mb_s = (cache_stats.bytes_read_nvme as f64 / (1024.0 * 1024.0)) / total_sec;
 
     let cost_params = CostParams {
@@ -278,17 +378,17 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
             .map(|d| d.name)
             .unwrap_or_else(|| "unknown".to_string()),
         model: model_name,
-        workload: cfg.workload.as_str().to_string(),
-        tokens: cfg.tokens,
+        workload: effective_workload.as_str().to_string(),
+        tokens: effective_tokens,
         num_layers,
         num_experts,
         top_k,
         sim_slab_bytes: actual_slab_bytes,
         vram_budget_bytes: vram_budget,
         ram_budget_bytes: ram_budget,
-        nvme_bw_gbps: cfg.nvme_bw_gbps,
-        pcie_bw_gbps: cfg.pcie_bw_gbps,
-        vram_bw_gbps: cfg.vram_bw_gbps,
+        nvme_bw_gbps: eff_nvme_bw_gbps,
+        pcie_bw_gbps: eff_pcie_bw_gbps,
+        vram_bw_gbps: eff_vram_bw_gbps,
         ttft_ms,
         prefill_tok_s: decode_tok_s * 3.5, // approximate batched prefill multiplier for report schema
         decode_tok_s,
@@ -298,6 +398,8 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         speculative,
         io_measurement,
         staging: staging_stats,
+        hw_profile_name,
+        trace_path: trace_path_str,
     })
 }
 

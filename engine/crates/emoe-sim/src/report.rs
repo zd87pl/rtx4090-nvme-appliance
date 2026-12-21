@@ -57,6 +57,8 @@ pub struct SimReport {
     pub speculative: ComparisonReport,
     pub io_measurement: IoMeasurement,
     pub staging: Option<StagingStats>,
+    pub hw_profile_name: Option<String>,
+    pub trace_path: Option<String>,
 }
 
 impl SimReport {
@@ -174,6 +176,12 @@ impl SimReport {
                 st.backpressure_stalls
             ));
         }
+        if let Some(ref prof) = self.hw_profile_name {
+            s.push_str(&format!("Hardware profile:   {prof}\n"));
+        }
+        if let Some(ref tp) = self.trace_path {
+            s.push_str(&format!("Router trace:       {tp}\n"));
+        }
         s
     }
 
@@ -284,6 +292,12 @@ impl SimReport {
             j.kv_u64("peak_in_use", st.peak_in_use as u64);
             j.kv_u64("backpressure_stalls", st.backpressure_stalls);
             j.end_obj();
+        }
+        if let Some(ref prof) = self.hw_profile_name {
+            j.kv_str("hw_profile", prof);
+        }
+        if let Some(ref tp) = self.trace_path {
+            j.kv_str("trace_path", tp);
         }
 
         j.end_obj();

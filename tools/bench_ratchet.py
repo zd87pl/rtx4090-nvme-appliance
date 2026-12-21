@@ -1,17 +1,39 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import math
 import subprocess
-import sys
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "engine" / "target" / "release" / "emoe"
 WORKLOADS = ["zipf-markov", "phase-shift", "uniform-adversarial"]
 
-def run_workload(w: str) -> dict:
+
+def build_sim_command(
+    w: str,
+    *,
+    hw_profile: Optional[str] = None,
+    trace: Optional[str] = None,
+) -> list[str]:
+    if trace is not None:
+        cmd = [str(BIN), "sim", "--trace", str(trace), "--seed", "42", "--json"]
+    else:
+        cmd = [str(BIN), "sim", "--workload", w, "--tokens", "512", "--seed", "42", "--json"]
+    if hw_profile is not None:
+        cmd.extend(["--hw-profile", str(hw_profile)])
+    return cmd
+
+
+def run_workload(
+    w: str,
+    *,
+    hw_profile: Optional[str] = None,
+    trace: Optional[str] = None,
+) -> dict:
     proc = subprocess.run(
-        [str(BIN), "sim", "--workload", w, "--tokens", "512", "--seed", "42", "--json"],
+        build_sim_command(w, hw_profile=hw_profile, trace=trace),
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -19,11 +41,19 @@ def run_workload(w: str) -> dict:
     )
     return json.loads(proc.stdout.strip())
 
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Deterministic multi-workload emoe-sim ratchet benchmark")
+    parser.add_argument("--out", default=None, help="Optional JSON output path")
+    parser.add_argument("--hw-profile", default=None, help="Optional opt-in HardwareProfile JSON path")
+    parser.add_argument("--trace", default=None, help="Optional opt-in router trace JSONL path")
+    args = parser.parse_args()
+
+    workloads = ["trace"] if args.trace is not None else WORKLOADS
     results = {}
     vals = []
-    for w in WORKLOADS:
-        data = run_workload(w)
+    for w in workloads:
+        data = run_workload(w, hw_profile=args.hw_profile, trace=args.trace)
         results[w] = {
             "decode_tok_s": data["decode_tok_s"],
             "ttft_ms": data["ttft_ms"],
@@ -54,11 +84,11 @@ def main() -> None:
         "composite_geomean_tok_s": round(geomean, 4),
         "workloads": results,
     }
-    if "--out" in sys.argv:
-        idx = sys.argv.index("--out")
-        Path(sys.argv[idx + 1]).write_text(json.dumps(out, indent=2) + "\n")
+    if args.out is not None:
+        Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
     print(f"METRIC={geomean:.4f}")
     print(json.dumps(out))
+
 
 if __name__ == "__main__":
     main()
