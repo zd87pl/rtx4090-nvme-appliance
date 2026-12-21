@@ -10,7 +10,7 @@ pub mod workload;
 
 pub use config::{SimConfig, WorkloadKind};
 pub use hw_profile::{CalibrationMetadata, HardwareProfile, HARDWARE_PROFILE_SCHEMA_VERSION};
-pub use report::{IoMeasurement, SimReport};
+pub use report::{IoMeasurement, KvReport, SimReport};
 pub use simulator::{
     run_simulation, SerializedGpuTransfer, PCIE_GEN3_X16_CEILING_GBPS, PCIE_GEN4_X16_CEILING_GBPS,
 };
@@ -410,5 +410,72 @@ mod tests {
                 .contains(&format!("\"lookahead_window\":{w}")));
             assert!(r.to_json().contains("\"expired_inflight\":"));
         }
+    }
+
+    #[test]
+    fn kv_tier_and_shared_pool_budget_wired_deterministically() {
+        let off = run_simulation(&SimConfig {
+            workload: WorkloadKind::ZipfMarkov,
+            tokens: 32,
+            num_layers: 4,
+            num_experts: 8,
+            top_k: 2,
+            enable_kv_tier: false,
+            ..SimConfig::default()
+        })
+        .expect("kv off");
+        assert!(!off.kv.enabled);
+        assert_eq!(off.shared_pool.kv_vram_bytes, 0);
+        assert_eq!(off.shared_pool.kv_ram_bytes, 0);
+        assert_eq!(off.shared_pool.moe_vram_bytes, off.shared_pool.total_vram_bytes);
+        let j_off = off.to_json();
+        assert!(j_off.contains("\"shared_pool\":{"));
+        assert!(j_off.contains("\"kv\":{\"enabled\":false"));
+
+        let cfg = SimConfig {
+            workload: WorkloadKind::ZipfMarkov,
+            tokens: 32,
+            num_layers: 4,
+            num_experts: 8,
+            top_k: 2,
+            enable_kv_tier: true,
+            kv_vram_ratio: 0.20,
+            kv_ram_ratio: 0.20,
+            kv_prefill_tokens: 64,
+            kv_context_tokens: 128,
+            ..SimConfig::default()
+        };
+        let on1 = run_simulation(&cfg).expect("kv on1");
+        let on2 = run_simulation(&cfg).expect("kv on2");
+        assert!(on1.kv.enabled);
+        assert_eq!(on1.shared_pool, on2.shared_pool);
+        assert_eq!(
+            on1.shared_pool.moe_vram_bytes + on1.shared_pool.kv_vram_bytes,
+            on1.shared_pool.total_vram_bytes
+        );
+        assert_eq!(
+            on1.shared_pool.moe_ram_bytes + on1.shared_pool.kv_ram_bytes,
+            on1.shared_pool.total_ram_bytes
+        );
+        assert!(on1.shared_pool.kv_vram_bytes > 0);
+        assert!(on1.shared_pool.kv_ram_bytes > 0);
+        assert!(on1.kv.stats.prefill_warmed_pages > 0);
+        assert!(on1.kv.stats.prefill_warm_hits > 0);
+        assert_eq!(
+            on1.kv.stats.bytes_read_nvme,
+            on1.kv.stats.bytes_read_nvme_demand + on1.kv.stats.bytes_read_nvme_prefill
+        );
+        assert_eq!(on1.kv.stats.sub_page_amplification_bytes, 0);
+        assert_eq!(on1.kv.stats.vram_hits, on2.kv.stats.vram_hits);
+        assert_eq!(on1.kv.stats.nvme_misses, on2.kv.stats.nvme_misses);
+        assert!(on1.kv.stats.worst_layer_id.is_some());
+        assert_eq!(on1.kv.stats.layer_hits.len(), 4);
+        assert_eq!(on1.kv.stats.layer_misses.len(), 4);
+        assert!(on1.decode_tok_s > 0.0);
+        let j_on = on1.to_json();
+        assert!(j_on.contains("\"kv\":{\"enabled\":true"));
+        assert!(j_on.contains("\"bytes_read_nvme_prefill\":"));
+        assert!(j_on.contains("\"bytes_read_nvme_demand\":"));
+        assert!(j_on.contains("\"evictions_total\":"));
     }
 }

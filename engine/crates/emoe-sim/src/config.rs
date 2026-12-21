@@ -76,6 +76,21 @@ pub struct SimConfig {
     pub trace_bounds: Option<(u32, u32)>,
     /// Optional cap on replayed tokens when `trace_path` is used (`None` replays the full trace).
     pub trace_limit_tokens: Option<usize>,
+    /// Opt-in live MFlashKV 4 KiB KV-tier + shared VRAM/RAM pool budget simulation.
+    /// Defaults to `false` to preserve the `v2-tuned` MoE-only ratchet baseline.
+    pub enable_kv_tier: bool,
+    /// Initial fraction of total VRAM pool allocated to KV cache when `enable_kv_tier` is true.
+    pub kv_vram_ratio: f64,
+    /// Initial fraction of total RAM pool allocated to KV cache when `enable_kv_tier` is true.
+    pub kv_ram_ratio: f64,
+    /// Number of prefix tokens warmed into KV VRAM prior to decode when `enable_kv_tier` is true.
+    pub kv_prefill_tokens: u64,
+    /// Initial virtual context length (tokens) registered per session when `enable_kv_tier` is true.
+    pub kv_context_tokens: u64,
+    /// Number of KV attention heads for the `.ekv` page layout.
+    pub kv_heads: u32,
+    /// Attention head dimension for the `.ekv` page layout.
+    pub kv_head_dim: u32,
 }
 
 impl Default for SimConfig {
@@ -103,6 +118,13 @@ impl Default for SimConfig {
             trace_path: None,
             trace_bounds: None,
             trace_limit_tokens: None,
+            enable_kv_tier: false,
+            kv_vram_ratio: 0.15,
+            kv_ram_ratio: 0.15,
+            kv_prefill_tokens: 64,
+            kv_context_tokens: 256,
+            kv_heads: 2,
+            kv_head_dim: 64,
         }
     }
 }

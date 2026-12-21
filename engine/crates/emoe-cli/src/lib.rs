@@ -395,7 +395,8 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
 [--layers L] [--experts E] [--top-k K] [--vram-ratio R] [--ram-ratio R] \
 [--nvme-gbps G] [--pcie-gbps G] [--vram-gbps G] [--sim-slab-mb M] \
 [--staging-mb M] [--seed S] [--hw-profile <profile.json>] [--trace <trace.jsonl>] \
-[--no-prefetch] [--no-real-io] [--json]"
+[--kv-tier] [--kv-vram-ratio R] [--kv-ram-ratio R] [--kv-prefill-tokens N] \
+[--kv-context-tokens N] [--no-prefetch] [--no-real-io] [--json]"
                 );
                 return Err("__HELP__".into());
             }
@@ -438,6 +439,11 @@ fn cmd_sim(rest: Vec<String>) -> Result<(), String> {
             "--trace" => {
                 cfg.trace_path = Some(PathBuf::from(c.next_value("--trace")?));
             }
+            "--kv-tier" => cfg.enable_kv_tier = true,
+            "--kv-vram-ratio" => cfg.kv_vram_ratio = c.parse_value("--kv-vram-ratio")?,
+            "--kv-ram-ratio" => cfg.kv_ram_ratio = c.parse_value("--kv-ram-ratio")?,
+            "--kv-prefill-tokens" => cfg.kv_prefill_tokens = c.parse_value("--kv-prefill-tokens")?,
+            "--kv-context-tokens" => cfg.kv_context_tokens = c.parse_value("--kv-context-tokens")?,
             "--no-prefetch" => cfg.enable_prefetch = false,
             "--no-real-io" => cfg.enable_real_io = false,
             "--json" => json_out = true,
@@ -1263,6 +1269,35 @@ mod tests {
             None,
         );
         assert_eq!(code, 0);
+
+        let kv_code = run_cli(
+            vec![
+                "emoe".into(),
+                "sim".into(),
+                "--workload".into(),
+                "zipf-markov".into(),
+                "--tokens".into(),
+                "16".into(),
+                "--layers".into(),
+                "4".into(),
+                "--experts".into(),
+                "8".into(),
+                "--top-k".into(),
+                "2".into(),
+                "--kv-tier".into(),
+                "--kv-vram-ratio".into(),
+                "0.20".into(),
+                "--kv-ram-ratio".into(),
+                "0.20".into(),
+                "--kv-prefill-tokens".into(),
+                "64".into(),
+                "--kv-context-tokens".into(),
+                "128".into(),
+                "--json".into(),
+            ],
+            None,
+        );
+        assert_eq!(kv_code, 0);
 
         // Conflicting --workload and --trace must fail cleanly
         let bad_code = run_cli(

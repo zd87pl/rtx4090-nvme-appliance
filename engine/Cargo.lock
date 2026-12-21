@@ -50,6 +50,7 @@ dependencies = [
  "emoe-cuda-ffi",
  "emoe-format",
  "emoe-io",
+ "emoe-kv",
  "emoe-prefetch",
  "emoe-speculative",
 ]

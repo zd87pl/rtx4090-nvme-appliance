@@ -294,6 +294,87 @@ def test_sim_json_to_ingest_payload_normalizes_rates_and_nested_counters() -> No
     assert m.prefetch_late_total == 5
 
 
+def test_end_to_end_emoe_cli_sim_json_to_telemetry_store() -> None:
+    import subprocess
+
+    repo_root = APPLIANCE_DIR.parent
+    proc = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--manifest-path",
+            str(repo_root / "engine" / "Cargo.toml"),
+            "-p",
+            "emoe-cli",
+            "--bin",
+            "emoe",
+            "--",
+            "sim",
+            "--workload",
+            "zipf-markov",
+            "--tokens",
+            "32",
+            "--layers",
+            "4",
+            "--experts",
+            "8",
+            "--top-k",
+            "2",
+            "--kv-tier",
+            "--kv-vram-ratio",
+            "0.20",
+            "--kv-ram-ratio",
+            "0.20",
+            "--kv-prefill-tokens",
+            "64",
+            "--kv-context-tokens",
+            "128",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    sim_data = json.loads(proc.stdout)
+    assert sim_data["schema_version"] == 2
+    assert sim_data["kv"]["enabled"] is True
+    assert sim_data["shared_pool"]["kv_vram_bytes"] > 0
+    assert (
+        sim_data["shared_pool"]["moe_vram_bytes"] + sim_data["shared_pool"]["kv_vram_bytes"]
+        == sim_data["shared_pool"]["total_vram_bytes"]
+    )
+    assert sim_data["cache"]["bytes_read_nvme"] == (
+        sim_data["cache"]["bytes_read_nvme_demand"]
+        + sim_data["cache"]["bytes_read_nvme_prefetch"]
+    )
+    assert sim_data["kv"]["bytes_read_nvme"] == (
+        sim_data["kv"]["bytes_read_nvme_demand"]
+        + sim_data["kv"]["bytes_read_nvme_prefill"]
+    )
+
+    payload = sim_json_to_ingest_payload(sim_data)
+    store = MetricsStore()
+    store.update(payload)
+    m = store.get_engine_metrics()
+    assert m.total_layer_count == 4
+    assert m.kv_prefill_warmed_pages_total > 0
+    assert m.kv_prefill_warm_hits_total > 0
+    assert m.kv_vram_budget_bytes == sim_data["shared_pool"]["kv_vram_bytes"]
+    assert m.moe_vram_budget_bytes == sim_data["shared_pool"]["moe_vram_bytes"]
+    assert m.nvme_bytes_read_total == sim_data["cache"]["bytes_read_nvme"]
+    assert m.nvme_bytes_read_demand_total == sim_data["cache"]["bytes_read_nvme_demand"]
+    assert m.nvme_bytes_read_prefetch_total == sim_data["cache"]["bytes_read_nvme_prefetch"]
+    assert 0.0 <= m.worst_layer_miss_ratio <= 1.0
+    assert 0.0 <= m.kv_worst_layer_miss_ratio <= 1.0
+    assert 0.0 <= m.prefetch_accuracy_ratio <= 1.0
+    prom = store.render_prometheus(MockGpuProbe().sample())
+    assert "emoe_kv_prefill_warm_hits_total" in prom
+    assert 'emoe_pool_budget_bytes{pool="kv",tier="vram"}' in prom
+    assert 'emoe_nvme_bytes_read_total{kind="prefetch"}' in prom
+
+
 def test_http_server_endpoints_and_ingest_limits() -> None:
     server = create_server(host="127.0.0.1", port=0, probe=MockGpuProbe())
     port = server.server_address[1]

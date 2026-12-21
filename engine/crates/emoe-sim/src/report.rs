@@ -2,10 +2,17 @@
 
 use emoe_cache::CacheStats;
 use emoe_io::StagingStats;
+use emoe_kv::{KvCacheStats, PoolBudgetSnapshot};
 use emoe_prefetch::PrefetchStats;
 use emoe_speculative::ComparisonReport;
 
 use crate::json::JsonWriter;
+
+#[derive(Debug, Clone, Default)]
+pub struct KvReport {
+    pub enabled: bool,
+    pub stats: KvCacheStats,
+}
 
 #[derive(Debug, Clone)]
 pub struct IoMeasurement {
@@ -82,6 +89,8 @@ pub struct SimReport {
     pub mean_layer_stall_us: f64,
     pub max_token_layer_misses: u64,
     pub lookahead_window: usize,
+    pub shared_pool: PoolBudgetSnapshot,
+    pub kv: KvReport,
     pub cache: CacheStats,
     pub prefetch: PrefetchStats,
     pub speculative: ComparisonReport,
@@ -171,6 +180,29 @@ impl SimReport {
             self.cache.pin_evictions,
             self.cache.pinned_experts_count
         ));
+        s.push_str("\nShared Pool & KV Tier:\n");
+        s.push_str(&format!(
+            "  Pool VRAM (MoE/KV): {:.2} / {:.2} GiB  |  RAM (MoE/KV): {:.2} / {:.2} GiB\n",
+            self.shared_pool.moe_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.shared_pool.kv_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.shared_pool.moe_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.shared_pool.kv_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        ));
+        if self.kv.enabled {
+            s.push_str(&format!(
+                "  KV cache:           VRAM {} ({:.1}%) | RAM {} ({:.1}%) | NVMe {} ({:.1}%) | warmed {} | evict {}\n",
+                self.kv.stats.vram_hits,
+                self.kv.stats.vram_hit_rate() * 100.0,
+                self.kv.stats.ram_hits,
+                self.kv.stats.ram_hit_rate() * 100.0,
+                self.kv.stats.nvme_misses,
+                self.kv.stats.nvme_miss_rate() * 100.0,
+                self.kv.stats.prefill_warm_hits,
+                self.kv.stats.evictions_total()
+            ));
+        } else {
+            s.push_str("  KV cache:           disabled (opt-in via --kv-tier)\n");
+        }
         s.push_str("\nLookahead Prefetcher:\n");
         s.push_str(&format!(
             "  Issued (W={}):       NVMe {} | H2D {}\n",
@@ -390,6 +422,80 @@ impl SimReport {
         j.begin_arr();
         for l in 0..self.cache.layer_hits.len() {
             j.push_f64(self.cache.layer_miss_rate(l as u32));
+        }
+        j.end_arr();
+        j.end_obj();
+
+        j.key("shared_pool");
+        j.begin_obj();
+        j.kv_u64("total_vram_bytes", self.shared_pool.total_vram_bytes);
+        j.kv_u64("total_ram_bytes", self.shared_pool.total_ram_bytes);
+        j.kv_u64("moe_vram_bytes", self.shared_pool.moe_vram_bytes);
+        j.kv_u64("kv_vram_bytes", self.shared_pool.kv_vram_bytes);
+        j.kv_u64("moe_ram_bytes", self.shared_pool.moe_ram_bytes);
+        j.kv_u64("kv_ram_bytes", self.shared_pool.kv_ram_bytes);
+        j.end_obj();
+
+        j.key("kv");
+        j.begin_obj();
+        j.kv_bool("enabled", self.kv.enabled);
+        j.kv_u64("total_requests", self.kv.stats.total_requests());
+        j.kv_u64("vram_hits", self.kv.stats.vram_hits);
+        j.kv_u64("ram_hits", self.kv.stats.ram_hits);
+        j.kv_u64("nvme_misses", self.kv.stats.nvme_misses);
+        j.kv_f64("vram_hit_rate", self.kv.stats.vram_hit_rate());
+        j.kv_f64("ram_hit_rate", self.kv.stats.ram_hit_rate());
+        j.kv_f64("nvme_miss_rate", self.kv.stats.nvme_miss_rate());
+        j.kv_u64("evictions_vram", self.kv.stats.evictions_vram);
+        j.kv_u64("evictions_ram", self.kv.stats.evictions_ram);
+        j.kv_u64("evictions_total", self.kv.stats.evictions_total());
+        j.kv_u64("sessions_evicted", self.kv.stats.sessions_evicted);
+        j.kv_u64("prefill_warmed_pages", self.kv.stats.prefill_warmed_pages);
+        j.kv_u64("prefill_warm_hits", self.kv.stats.prefill_warm_hits);
+        j.kv_u64("bytes_read_nvme", self.kv.stats.bytes_read_nvme);
+        j.kv_u64(
+            "bytes_read_nvme_demand",
+            self.kv.stats.bytes_read_nvme_demand,
+        );
+        j.kv_u64(
+            "bytes_read_nvme_prefill",
+            self.kv.stats.bytes_read_nvme_prefill,
+        );
+        j.kv_f64(
+            "nvme_prefill_byte_fraction",
+            self.kv.stats.nvme_prefill_byte_fraction(),
+        );
+        j.kv_u64("bytes_uploaded_h2d", self.kv.stats.bytes_uploaded_h2d);
+        j.kv_u64(
+            "sub_page_amplification_bytes",
+            self.kv.stats.sub_page_amplification_bytes,
+        );
+        j.kv_u64("vram_used_bytes", self.kv.stats.vram_used_bytes);
+        j.kv_u64("ram_used_bytes", self.kv.stats.ram_used_bytes);
+        j.kv_u64("vram_budget_bytes", self.kv.stats.vram_budget_bytes);
+        j.kv_u64("ram_budget_bytes", self.kv.stats.ram_budget_bytes);
+        j.kv_u64(
+            "resident_vram_pages",
+            self.kv.stats.resident_vram_pages as u64,
+        );
+        j.kv_u64(
+            "resident_ram_pages",
+            self.kv.stats.resident_ram_pages as u64,
+        );
+        j.kv_u64("registered_pages", self.kv.stats.registered_pages as u64);
+        j.kv_u64("max_layer_misses", self.kv.stats.max_layer_misses);
+        j.kv_u64_opt("worst_layer_id", self.kv.stats.worst_layer_id.map(u64::from));
+        j.kv_f64("worst_layer_miss_rate", self.kv.stats.worst_layer_miss_rate);
+        j.key("layer_hits");
+        j.begin_arr();
+        for &v in &self.kv.stats.layer_hits {
+            j.push_u64(v);
+        }
+        j.end_arr();
+        j.key("layer_misses");
+        j.begin_arr();
+        for &v in &self.kv.stats.layer_misses {
+            j.push_u64(v);
         }
         j.end_arr();
         j.end_obj();

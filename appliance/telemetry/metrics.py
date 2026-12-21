@@ -85,6 +85,7 @@ _INT_FIELDS = frozenset(
         "prefetch_hits_total",
         "prefetch_late_total",
         "prefetch_wasted_total",
+        "prefetch_expired_total",
     }
 )
 ALLOWED_INGEST_FIELDS = _STRING_FIELDS | _FLOAT_FIELDS | _INT_FIELDS
@@ -146,6 +147,7 @@ class EngineMetrics:
     prefetch_hits_total: int = 0
     prefetch_late_total: int = 0
     prefetch_wasted_total: int = 0
+    prefetch_expired_total: int = 0
     speculative_speedup: float = 1.0
     speculative_avg_k: float = 0.0
 
@@ -277,6 +279,7 @@ def sim_json_to_ingest_payload(sim_data: dict[str, Any]) -> dict[str, Any]:
         ("prefetch_hits_total", (("prefetch", "useful_hits"),)),
         ("prefetch_late_total", (("prefetch", "late_hits"),)),
         ("prefetch_wasted_total", (("prefetch", "wasted_prefetches"),)),
+        ("prefetch_expired_total", (("prefetch", "expired_inflight"),)),
         ("kv_vram_requests_total", (("kv", "vram_hits"),)),
         ("kv_ram_requests_total", (("kv", "ram_hits"),)),
         ("kv_nvme_requests_total", (("kv", "nvme_misses"),)),
@@ -522,6 +525,9 @@ class MetricsStore:
             "# HELP emoe_prefetch_wasted_total Total prefetched expert slabs evicted unused.",
             "# TYPE emoe_prefetch_wasted_total counter",
             f"emoe_prefetch_wasted_total {m.prefetch_wasted_total}",
+            "# HELP emoe_prefetch_expired_total Total stale inflight prefetches expired on skip/rollback.",
+            "# TYPE emoe_prefetch_expired_total counter",
+            f"emoe_prefetch_expired_total {m.prefetch_expired_total}",
             "# HELP emoe_speculative_speedup Ratio of cache-aware speculative decode speed vs baseline.",
             "# TYPE emoe_speculative_speedup gauge",
             f"emoe_speculative_speedup {_fmt_float(m.speculative_speedup)}",

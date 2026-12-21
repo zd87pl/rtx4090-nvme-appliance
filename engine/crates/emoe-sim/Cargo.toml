@@ -11,6 +11,7 @@ emoe-cache = { path = "../emoe-cache" }
 emoe-cuda-ffi = { path = "../emoe-cuda-ffi" }
 emoe-format = { path = "../emoe-format" }
 emoe-io = { path = "../emoe-io" }
+emoe-kv = { path = "../emoe-kv" }
 emoe-prefetch = { path = "../emoe-prefetch" }
 emoe-speculative = { path = "../emoe-speculative" }
 

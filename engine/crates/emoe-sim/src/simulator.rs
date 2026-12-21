@@ -10,6 +10,10 @@ use emoe_io::{
     GpuTransferBackend, IoBackend, IoError, PosixPreadBackend, StagingRing, TransferStats,
     TransferTicket,
 };
+use emoe_kv::{
+    KvDtype, KvPageId, KvPageLayout, KvTier, KvTierCache, SharedPoolBudget,
+    EKV_DEFAULT_TOKENS_PER_PAGE, EKV_HEADER_BYTES,
+};
 use emoe_prefetch::{
     LookaheadPrefetcher, PrefetchConfig, RouterPredictor, TransitionMatrixPredictor,
 };
@@ -17,7 +21,7 @@ use emoe_speculative::{compare_strategies, CostParams, GateConfig, TraceStep};
 
 use crate::config::{SimConfig, WorkloadKind};
 use crate::hw_profile::HardwareProfile;
-use crate::report::{IoMeasurement, SimReport};
+use crate::report::{IoMeasurement, KvReport, SimReport};
 use crate::trace::load_router_trace;
 use crate::workload::{generate_trace, RoutingTrace};
 
@@ -332,13 +336,81 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     let total_model_bytes = total_experts * actual_slab_bytes;
     let vram_budget = ((total_model_bytes as f64) * cfg.vram_ratio.clamp(0.05, 0.95)) as u64;
     let ram_budget = ((total_model_bytes as f64) * cfg.ram_ratio.clamp(0.05, 0.95)) as u64;
+    let moe_floor = actual_slab_bytes * u64::from(top_k) * 2;
+
+    let (shared_pool, kv_cache_opt, kv_prefill_pages): (
+        SharedPoolBudget,
+        Option<KvTierCache>,
+        u32,
+    ) = if cfg.enable_kv_tier {
+        let kv_layout = KvPageLayout::new(
+            num_layers,
+            cfg.kv_heads,
+            cfg.kv_head_dim,
+            EKV_DEFAULT_TOKENS_PER_PAGE,
+            KvDtype::Fp8E4M3,
+        )
+        .map_err(|e| format!("invalid KV layout: {e}"))?;
+        let page_bytes = kv_layout.page_bytes;
+        let total_vram_pool = vram_budget.max(moe_floor.saturating_add(page_bytes));
+        let total_ram_pool = ram_budget.max(moe_floor.saturating_add(page_bytes));
+        let min_moe_vram = ((total_vram_pool as f64 * 0.50).max(moe_floor as f64) as u64)
+            .min(total_vram_pool.saturating_sub(page_bytes));
+        let min_moe_ram = ((total_ram_pool as f64 * 0.50).max(moe_floor as f64) as u64)
+            .min(total_ram_pool.saturating_sub(page_bytes));
+        let min_kv_vram = page_bytes.min(total_vram_pool.saturating_sub(min_moe_vram));
+        let min_kv_ram = page_bytes.min(total_ram_pool.saturating_sub(min_moe_ram));
+        let init_kv_vram = (total_vram_pool as f64 * cfg.kv_vram_ratio.clamp(0.0, 0.45)) as u64;
+        let init_kv_ram = (total_ram_pool as f64 * cfg.kv_ram_ratio.clamp(0.0, 0.45)) as u64;
+        let pool = SharedPoolBudget::new(
+            total_vram_pool,
+            total_ram_pool,
+            min_moe_vram,
+            min_kv_vram,
+            min_moe_ram,
+            min_kv_ram,
+            init_kv_vram,
+            init_kv_ram,
+        )
+        .map_err(|e| format!("shared pool budget init failed: {e}"))?;
+        let snap = pool.snapshot();
+        let kv_cache = KvTierCache::new(kv_layout, snap.kv_vram_bytes, snap.kv_ram_bytes);
+        let total_ctx_tokens = cfg
+            .kv_context_tokens
+            .saturating_add(effective_tokens as u64)
+            .max(1);
+        kv_cache
+            .register_session_tokens(1, total_ctx_tokens, EKV_HEADER_BYTES as u64)
+            .map_err(|e| format!("KV session registration failed: {e}"))?;
+        let prefill_toks = cfg.kv_prefill_tokens.min(total_ctx_tokens);
+        let prefill_pages = if prefill_toks == 0 {
+            0
+        } else {
+            kv_layout.pages_for_tokens(prefill_toks)
+        };
+        (pool, Some(kv_cache), prefill_pages)
+    } else {
+        let pool = SharedPoolBudget::new(
+            vram_budget,
+            ram_budget,
+            vram_budget,
+            0,
+            ram_budget,
+            0,
+            0,
+            0,
+        )
+        .map_err(|e| format!("shared pool budget init failed: {e}"))?;
+        (pool, None, 0)
+    };
+    let initial_pool_snap = shared_pool.snapshot();
 
     // Per-token decay scale (32 tokens) with pin/unpin hysteresis (pin at 3.0, unpin below 1.5)
     // to eliminate thrashing while still adapting across phase shifts.
     let cache = TieredCache::new_with_tuning(
         CacheConfig {
-            vram_budget_bytes: vram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
-            ram_budget_bytes: ram_budget.max(actual_slab_bytes * u64::from(top_k) * 2),
+            vram_budget_bytes: initial_pool_snap.moe_vram_bytes.max(moe_floor),
+            ram_budget_bytes: initial_pool_snap.moe_ram_bytes.max(moe_floor),
             pin_ratio: 0.40,
             pin_min_hits: 3,
             decay_interval: (u64::from(num_layers) * u64::from(top_k) * 32).max(256),
@@ -459,6 +531,28 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     };
 
     let mut sim_clock_us = 0.0f64;
+    if let Some(ref kv_cache) = kv_cache_opt {
+        if kv_prefill_pages > 0 {
+            let mut prefix_ids =
+                Vec::with_capacity((num_layers as usize).saturating_mul(kv_prefill_pages as usize));
+            for l in 0..num_layers {
+                for p in 0..kv_prefill_pages {
+                    prefix_ids.push(KvPageId::new(1, l, p));
+                }
+            }
+            let warm = kv_cache.prefill_warm(&prefix_ids, true);
+            if warm.bytes_read_nvme > 0 {
+                let (_s, nvme_end) = nvme_link.schedule_read(warm.bytes_read_nvme, 0.0, false);
+                let tx = pcie_tx.schedule_transfer_at(
+                    warm.bytes_read_nvme.min(usize::MAX as u64) as usize,
+                    nvme_end,
+                    1,
+                );
+                let _ = tx;
+            }
+        }
+        kv_cache.sync_with_shared_budget(&shared_pool);
+    }
     let mut ttft_ms = 0.0f64;
     let mut spec_trace = Vec::with_capacity(effective_tokens);
     let mut inflight_nvme_done: HashMap<ExpertId, f64> = HashMap::new();
@@ -605,6 +699,45 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
                 }
             }
 
+            if let Some(ref kv_cache) = kv_cache_opt {
+                let kv_page_bytes = kv_cache.layout().page_bytes;
+                let mut touch_kv = |pid: KvPageId| -> Result<(), String> {
+                    let out = kv_cache
+                        .touch_page(pid)
+                        .map_err(|e| format!("KV touch failed: {e}"))?;
+                    let done_us = match out.source_tier {
+                        KvTier::Vram => layer_start_us,
+                        KvTier::Ram => {
+                            pcie_tx
+                                .schedule_transfer_at(kv_page_bytes as usize, layer_start_us, 0)
+                                .end_us
+                        }
+                        KvTier::Nvme => {
+                            let (_s, nvme_end) =
+                                nvme_link.schedule_read(kv_page_bytes, layer_start_us, true);
+                            pcie_tx
+                                .schedule_transfer_at(kv_page_bytes as usize, nvme_end, 0)
+                                .end_us
+                        }
+                    };
+                    if done_us > layer_io_done_us {
+                        layer_io_done_us = done_us;
+                    }
+                    Ok(())
+                };
+                if kv_prefill_pages > 0 {
+                    let p = (tok_idx as u32 + layer_u32) % kv_prefill_pages;
+                    touch_kv(KvPageId::new(1, layer_u32, p))?;
+                }
+                let tail_id = KvPageId::from_token_offset(
+                    1,
+                    layer_u32,
+                    cfg.kv_context_tokens.saturating_add(tok_idx as u64),
+                    EKV_DEFAULT_TOKENS_PER_PAGE,
+                );
+                touch_kv(tail_id)?;
+            }
+
             let layer_compute_us = t_dense_layer_us + (active.len() as f64 * t_vram_us);
             let layer_compute_done_us = layer_start_us + layer_compute_us;
             let layer_end_us = layer_compute_done_us.max(layer_io_done_us);
@@ -656,13 +789,30 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
     prefetcher.finalize();
     let cache_stats = cache.stats();
     let pf_stats = prefetcher.stats().clone();
+    let kv_report = match kv_cache_opt {
+        Some(ref kv_cache) => {
+            kv_cache.sync_with_shared_budget(&shared_pool);
+            KvReport {
+                enabled: true,
+                stats: kv_cache.stats(),
+            }
+        }
+        None => KvReport::default(),
+    };
+    let final_pool_snap = shared_pool.snapshot();
 
-    // Enforce physical NVMe and PCIe Gen4 H2D link ceilings (prefetch and demand share the buses).
+    // Enforce physical NVMe and PCIe Gen4 H2D link ceilings (prefetch, demand, and KV share buses).
+    let total_nvme_bytes = cache_stats
+        .bytes_read_nvme
+        .saturating_add(kv_report.stats.bytes_read_nvme);
+    let total_h2d_bytes = cache_stats
+        .bytes_uploaded_h2d
+        .saturating_add(kv_report.stats.bytes_uploaded_h2d);
     let raw_decode_sec = (sim_clock_us / 1_000_000.0).max(1e-9);
     let nvme_bus_sec = nvme_link.busy_until_us / 1_000_000.0;
     let pcie_bus_sec = pcie_tx.makespan_us() / 1_000_000.0;
-    let min_nvme_sec = cache_stats.bytes_read_nvme as f64 / (eff_nvme_bw_gbps.max(0.1) * 1e9);
-    let min_pcie_sec = cache_stats.bytes_uploaded_h2d as f64 / (eff_pcie_bw_gbps.max(0.1) * 1e9);
+    let min_nvme_sec = total_nvme_bytes as f64 / (eff_nvme_bw_gbps.max(0.1) * 1e9);
+    let min_pcie_sec = total_h2d_bytes as f64 / (eff_pcie_bw_gbps.max(0.1) * 1e9);
     let total_sec = raw_decode_sec
         .max(nvme_bus_sec)
         .max(pcie_bus_sec)
@@ -670,10 +820,10 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         .max(min_pcie_sec);
 
     let decode_tok_s = effective_tokens as f64 / total_sec;
-    let nvme_bytes_per_s = cache_stats.bytes_read_nvme as f64 / total_sec;
+    let nvme_bytes_per_s = total_nvme_bytes as f64 / total_sec;
     let nvme_throughput_mb_s_decimal = nvme_bytes_per_s / 1_000_000.0;
     let nvme_throughput_mib_s = nvme_bytes_per_s / (1024.0 * 1024.0);
-    let pcie_h2d_bytes_per_s = cache_stats.bytes_uploaded_h2d as f64 / total_sec;
+    let pcie_h2d_bytes_per_s = total_h2d_bytes as f64 / total_sec;
     let pcie_h2d_throughput_mb_s_decimal = pcie_h2d_bytes_per_s / 1_000_000.0;
     let pcie_h2d_throughput_mib_s = pcie_h2d_bytes_per_s / (1024.0 * 1024.0);
 
@@ -744,6 +894,8 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport, String> {
         mean_layer_stall_us,
         max_token_layer_misses,
         lookahead_window: lookahead_w,
+        shared_pool: final_pool_snap,
+        kv: kv_report,
         cache: cache_stats,
         prefetch: pf_stats,
         speculative,
