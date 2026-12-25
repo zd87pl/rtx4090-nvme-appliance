@@ -722,7 +722,11 @@ emoe_status_t emoe_cuda_get_device_info(int device_id, emoe_device_info_t *out) 
     out->free_vram_bytes = (uint64_t)free_b;
     out->sm_count = (uint32_t)prop.multiProcessorCount;
     out->is_cpu_ref = 0u;
-    strncpy(out->name, prop.name, sizeof(out->name) - 1u);
+    {
+        size_t n = strnlen(prop.name, sizeof(out->name) - 1u);
+        memcpy(out->name, prop.name, n);
+        out->name[n] = '\0';
+    }
     return EMOE_OK;
 }
 

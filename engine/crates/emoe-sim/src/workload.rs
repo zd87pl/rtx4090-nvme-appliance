@@ -56,13 +56,7 @@ pub fn generate_trace(
     for t in 0..num_tokens {
         let mut layers = Vec::with_capacity(num_layers as usize);
         let phase_offset = match kind {
-            WorkloadKind::PhaseShift => {
-                if t >= num_tokens / 2 {
-                    (num_experts / 2) as usize
-                } else {
-                    0
-                }
-            }
+            WorkloadKind::PhaseShift if t >= num_tokens / 2 => (num_experts / 2) as usize,
             _ => 0,
         };
 
