@@ -1,0 +1,14 @@
+[Unit]
+Description=Unified Tailscale LLM router (rtx + M5 Max), tailnet :4000
+After=network-online.target llama-swap.service
+Wants=llama-swap.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/llm-router -config %h/.config/llm-router/router.json
+Restart=always
+RestartSec=3s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+{
+  "node": "mac",
+  "listen": ["127.0.0.1:4000", "tailscale:4000"],
+  "rtx_upstream": "http://rtx.taila9f75f.ts.net:4000",
+  "m5_upstream": "http://127.0.0.1:8080",
+  "m5_default_model": "",
+  "fallback_model": "qwen3-coder-30b",
+  "rtx_models": ["qwen3-coder-30b", "deepseek-v4.1-flash"]
+}
