@@ -1,6 +1,16 @@
 #include "emoe_cuda.h"
 #include "../src/emoe_iq2_tables.h"
 
+/*
+ * CMake Release builds define NDEBUG, which turns every assert() into a no-op.
+ * This test performs its CUDA/CPU-ref API calls *inside* assert(), so under
+ * NDEBUG those calls (init, pinned alloc, memcpy, GEMV, ...) were compiled out,
+ * leaving outputs uninitialized and crashing (SIGSEGV) while also tripping
+ * -Wuninitialized / -Wunused warnings. Keep assertions enabled in all build types.
+ */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
