@@ -6,12 +6,12 @@
 #
 # Result: llm-router runs as a launchd user agent on 127.0.0.1:4000 and the Mac's
 # Tailscale IPv4 :4000. M5/MLX models go to the local MLX server (default
-# http://127.0.0.1:8080, override with M5_UPSTREAM=...), rtx models go over
+# http://127.0.0.1:8081, mlx_vlm.server with Qwen4-35B; override with M5_UPSTREAM=...), rtx models go over
 # Tailscale to the rtx router at http://rtx.taila9f75f.ts.net:4000 (one WAN hop).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-M5_UPSTREAM="${M5_UPSTREAM:-http://127.0.0.1:8080}"
+M5_UPSTREAM="${M5_UPSTREAM:-http://127.0.0.1:8081}"
 BIN_DIR="$HOME/.local/bin"
 CFG_DIR="$HOME/.config/llm-router"
 PLIST="$HOME/Library/LaunchAgents/com.zd87pl.llm-router.plist"
@@ -35,7 +35,13 @@ else
   exit 1
 fi
 
-sed "s#http://127.0.0.1:8080#$M5_UPSTREAM#" "$HERE/config/router.mac.json" > "$CFG_DIR/router.json"
+python3 - "$HERE/config/router.mac.json" "$CFG_DIR/router.json" "$M5_UPSTREAM" <<'PY'
+import json, sys
+src, dst, upstream = sys.argv[1:]
+cfg = json.load(open(src))
+cfg["m5_upstream"] = upstream
+json.dump(cfg, open(dst, "w"), indent=2)
+PY
 sed "s#__HOME__#$HOME#g" "$HERE/launchd/com.zd87pl.llm-router.plist" > "$PLIST"
 
 launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true

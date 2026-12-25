@@ -179,10 +179,15 @@ func cleanErr(err error) string {
 }
 
 // probe queries /v1/models on a backend (works for llama-swap, llama-server and MLX servers).
-func (rt *Router) probe(ctx context.Context, base string) backendStatus {
+// side is the backend being probed ("rtx" or "m5"). When that backend is itself an
+// llm-router (peer mirror), its /v1/models is aggregated, so entries owned by the other
+// side or router aliases are dropped. That keeps routing decisions loop-free.
+func (rt *Router) probe(ctx context.Context, base, side string) backendStatus {
 	st := backendStatus{URL: base, Models: []string{}}
 	start := time.Now()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/v1/models", nil)
+	// Ask a peer llm-router for its local backend only, so two routers never probe each other recursively.
+	req.Header.Set(localHeader, "1")
 	resp, err := rt.client.Do(req)
 	st.LatencyMs = time.Since(start).Milliseconds()
 	if err != nil {
@@ -197,7 +202,8 @@ func (rt *Router) probe(ctx context.Context, base string) backendStatus {
 	}
 	var parsed struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID      string `json:"id"`
+			OwnedBy string `json:"owned_by"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -205,9 +211,22 @@ func (rt *Router) probe(ctx context.Context, base string) backendStatus {
 		return st
 	}
 	for _, m := range parsed.Data {
-		if m.ID != "" {
-			st.Models = append(st.Models, m.ID)
+		if m.ID == "" || strings.HasPrefix(m.ID, "/") {
+			continue // skip local snapshot paths some MLX servers advertise
 		}
+		if m.OwnedBy == "llm-router-alias" {
+			continue
+		}
+		if side == backendRTX && m.OwnedBy == "m5-max" {
+			continue
+		}
+		if side == backendM5 && m.OwnedBy == "rtx" {
+			continue
+		}
+		if strings.HasPrefix(m.ID, "rtx/") || strings.HasPrefix(m.ID, "m5/") {
+			continue
+		}
+		st.Models = append(st.Models, m.ID)
 	}
 	st.OK = true
 	return st
@@ -227,8 +246,8 @@ func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
 	var a, b backendStatus
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream) }()
-	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream) }()
+	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()
+	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()
 	wg.Wait()
 
 	rt.mu.Lock()
@@ -310,6 +329,17 @@ func (rt *Router) route(model string, rtxModels, m5Models []string, m5Online boo
 	return decision{backendRTX, name, "unknown model, rtx default"}
 }
 
+const hopHeader = "X-LLM-Router-Hop"
+const localHeader = "X-LLM-Router-Local"
+
+// isRemote reports whether backend is reached over Tailscale from this node.
+func (rt *Router) isRemote(backend string) bool {
+	if rt.cfg.Node == "mac" {
+		return backend == backendRTX
+	}
+	return backend == backendM5
+}
+
 func (rt *Router) proxyFor(backend string) *httputil.ReverseProxy {
 	if backend == backendM5 {
 		return rt.m5Prox
@@ -381,6 +411,13 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 	rtxSt, m5St := rt.statuses(r.Context())
 	d := rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
 
+	if r.Header.Get(hopHeader) != "" && rt.isRemote(d.Backend) {
+		writeErr(w, http.StatusLoopDetected,
+			fmt.Sprintf("routing loop prevented: model %q already crossed from the peer router and would be sent back to %s", model, d.Backend),
+			"routing_loop")
+		return
+	}
+
 	if d.Backend == backendM5 && !m5St.OK {
 		writeErr(w, http.StatusServiceUnavailable,
 			fmt.Sprintf("M5 Max backend (%s) is offline: %s. Use model 'auto' or 'mac' to fall back to rtx/%s, or an rtx model (%s).",
@@ -406,6 +443,11 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 	r.ContentLength = int64(len(body))
 	r.Header.Set("Content-Length", fmt.Sprint(len(body)))
 	r.Header.Del("Accept-Encoding")
+	if rt.isRemote(d.Backend) {
+		r.Header.Set(hopHeader, rt.cfg.Node)
+	} else {
+		r.Header.Del(hopHeader)
+	}
 	rt.proxyFor(d.Backend).ServeHTTP(w, r)
 }
 
@@ -462,7 +504,23 @@ type modelEntry struct {
 }
 
 func (rt *Router) modelList(ctx context.Context) []modelEntry {
-	rtxSt, m5St := rt.statuses(ctx)
+	return rt.modelListScoped(ctx, false)
+}
+
+// modelListScoped lists models; localOnly skips probing the remote peer router.
+func (rt *Router) modelListScoped(ctx context.Context, localOnly bool) []modelEntry {
+	var rtxSt, m5St backendStatus
+	if localOnly {
+		pctx, cancel := context.WithTimeout(ctx, time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond)
+		defer cancel()
+		if rt.cfg.Node == "mac" {
+			m5St = rt.probe(pctx, rt.cfg.M5Upstream, backendM5)
+		} else {
+			rtxSt = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX)
+		}
+	} else {
+		rtxSt, m5St = rt.statuses(ctx)
+	}
 	now := time.Now().Unix()
 	seen := map[string]bool{}
 	var out []modelEntry
@@ -474,7 +532,7 @@ func (rt *Router) modelList(ctx context.Context) []modelEntry {
 		out = append(out, modelEntry{ID: id, Object: "model", Created: now, OwnedBy: owner})
 	}
 	rtxModels := rtxSt.Models
-	if !rtxSt.OK && len(rtxModels) == 0 {
+	if !rtxSt.OK && len(rtxModels) == 0 && !(localOnly && rt.cfg.Node == "mac") {
 		rtxModels = rt.cfg.RTXModels
 	}
 	for _, m := range rtxModels {
@@ -504,7 +562,8 @@ func (rt *Router) modelList(ctx context.Context) []modelEntry {
 
 func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": rt.modelList(r.Context())})
+	localOnly := r.Header.Get(localHeader) != ""
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": rt.modelListScoped(r.Context(), localOnly)})
 }
 
 func (rt *Router) handleModelGet(w http.ResponseWriter, r *http.Request) {

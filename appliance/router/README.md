@@ -70,7 +70,7 @@ bash appliance/router/setup-m5-max.sh
 
 This builds the darwin/arm64 binary (or uses `~/.local/bin/llm-router-darwin-arm64` copied from rtx),
 installs `config/router.mac.json`, and loads the launchd agent `com.zd87pl.llm-router`.
-On the Mac, M5/MLX models go to the local MLX server (`http://127.0.0.1:8080` by default,
+On the Mac, M5/MLX models go to the local MLX server (`http://127.0.0.1:8081`, `mlx_vlm.server` serving `benthecarman/Qwen4-35B-A3B-uncensored-MLX-8bit`, by default,
 override with `M5_UPSTREAM=http://127.0.0.1:<port>`), and rtx models go to
 `http://rtx.taila9f75f.ts.net:4000` over Tailscale. Local endpoint: `http://127.0.0.1:4000/v1`.
 
@@ -89,3 +89,15 @@ Custom `aliases` in the JSON are merged onto the defaults.
 ```bash
 cd appliance/router && go test ./...
 ```
+
+## Peer mirroring without loops
+
+The MLX server on the M5 Max listens on `127.0.0.1:8081` only, so rtx cannot reach it directly.
+Instead, rtx's `m5_upstream` points at the M5 Max mirror router (`http://0x7d0s-macbook-pro.taila9f75f.ts.net:4000`),
+which forwards to its local MLX server. To keep the two routers from looping:
+
+- Router probes send `X-LLM-Router-Local: 1`, and a router answering that header lists only its own local backend,
+  so the routers never probe each other recursively.
+- Models advertised by a peer router with `owned_by` of the other side, router aliases, and `rtx/`/`m5/` prefixes are ignored.
+- A request forwarded to the remote peer carries `X-LLM-Router-Hop`; if it would be forwarded across the tailnet again,
+  the router returns HTTP 508 instead of bouncing it.
