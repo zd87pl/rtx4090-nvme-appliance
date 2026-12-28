@@ -1,0 +1,67 @@
+# Live llama-swap config for rtx (systemd --user, saryd). Bound to 127.0.0.1:8081;
+# the unified llm-router (Tailscale :4000) is the public entry point.
+#
+# Both models share the exclusive_gpu group so VRAM is fully released before a swap.
+# The design-time multi-engine template remains in appliance/config/llama-swap.yaml.
+
+healthCheckTimeout: 1800
+logLevel: info
+startPort: 18081
+
+groups:
+  exclusive_gpu:
+    swap: true
+    exclusive: true
+    members:
+      - qwen3-coder-30b
+      - deepseek-v4.1-flash
+
+models:
+  # Mode A: VRAM-resident daily driver (verified ~264 tok/s generation on the RTX 4090).
+  qwen3-coder-30b:
+    name: "Qwen3-Coder-30B-A3B-Instruct (Q4_K_M)"
+    description: "Mode A: 24 GB VRAM-resident coding daily driver."
+    aliases:
+      - "rtx/qwen3-coder-30b"
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 300
+    checkEndpoint: "/health"
+    cmd: >-
+      /home/saryd/.local/bin/llama-server
+      -m /models/gguf/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+      --host 127.0.0.1
+      --port ${PORT}
+      -ngl 99
+      -fa on
+      -c 32768
+      --jinja
+
+  # Mode B: DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (9 shards, ~506.85 GB), 3-tier VRAM/RAM/NVMe.
+  # Point at shard 1; llama.cpp discovers the remaining shards automatically.
+  # Only usable once /models/deepseek-v4.1-flash/.DONE exists (download finished).
+  deepseek-v4.1-flash:
+    name: "DeepSeek-V4.1-Flash-1214 (UD-Q4_K_XL)"
+    description: "Mode B: frontier MoE streamed across VRAM + 128 GB RAM + /models NVMe; Engram table read lazily from NVMe."
+    aliases:
+      - "rtx/deepseek-v4.1-flash"
+    proxy: "http://127.0.0.1:${PORT}"
+    ttl: 600
+    checkEndpoint: "/health"
+    cmd: >-
+      /home/saryd/.local/bin/llama-server
+      -m /models/deepseek-v4.1-flash/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf
+      --host 127.0.0.1
+      --port ${PORT}
+      --load-mode mmap
+      --lazy-mode on
+      -ot "per_layer_token_embd.weight=CPU"
+      -ngl 99
+      --moe-cache-fit
+      -fa on
+      -c 16384
+      --jinja
+      --temp 1.0
+      --top-p 1.0
+      --top-k 0
+      --min-p 0.0
+      --chat-template-kwargs '{"reasoning_effort":75}'

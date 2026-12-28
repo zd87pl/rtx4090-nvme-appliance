@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 .venv/
 *.emoe
+appliance/router/llm-router
+appliance/router/dist/
