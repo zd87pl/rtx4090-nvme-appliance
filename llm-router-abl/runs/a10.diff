@@ -1,0 +1,217 @@
+diff --git a/appliance/router/cmd/llm-router/alias_decisions.go b/appliance/router/cmd/llm-router/alias_decisions.go
+new file mode 100644
+index 0000000..469cb91
+--- /dev/null
++++ b/appliance/router/cmd/llm-router/alias_decisions.go
+@@ -0,0 +1,32 @@
++package main
++
++// aliasDecision contains the immutable parts of an alias route. The alias itself
++// is retained so a caller that mutates Router.cfg can never use a stale decision.
++type aliasDecision struct {
++	alias          Alias
++	rtx            decision
++	m5OnlineReason string
++	m5Offline      decision
++}
++
++func precomputeAliasDecision(lower string, a Alias) aliasDecision {
++	d := aliasDecision{alias: a}
++	if a.Backend == backendM5 {
++		d.m5OnlineReason = "alias " + lower + " -> m5"
++		if a.Fallback != "" {
++			d.m5Offline = decision{backendRTX, a.Fallback, "alias " + lower + ": m5 offline, fallback -> rtx/" + a.Fallback}
++		} else {
++			d.m5Offline = decision{backendM5, a.Model, "alias " + lower + " -> m5 (offline)"}
++		}
++		return d
++	}
++	d.rtx = decision{backendRTX, a.Model, "alias " + lower + " -> rtx/" + a.Model}
++	return d
++}
++
++// cachedAliasDecision returns a precomputed decision only while the alias is
++// unchanged. New or modified aliases use the ordinary construction path.
++func (rt *Router) cachedAliasDecision(lower string, a Alias) (aliasDecision, bool) {
++	d, ok := rt.aliasDecisions[lower]
++	return d, ok && d.alias == a
++}
+diff --git a/appliance/router/cmd/llm-router/failover.go b/appliance/router/cmd/llm-router/failover.go
+index 4cff0e6..93434f6 100644
+--- a/appliance/router/cmd/llm-router/failover.go
++++ b/appliance/router/cmd/llm-router/failover.go
+@@ -16,7 +16,12 @@ import (
+ // m5AliasFallback returns the fallback for an M5 alias. Explicit m5/ model
+ // requests and aliases without a fallback must never be retried on rtx.
+ func (rt *Router) m5AliasFallback(model string) (string, bool) {
+-	a, ok := rt.cfg.Aliases[strings.ToLower(strings.TrimSpace(model))]
++	name := strings.TrimSpace(model)
++	return rt.m5AliasFallbackLower(strings.ToLower(name))
++}
++
++func (rt *Router) m5AliasFallbackLower(lower string) (string, bool) {
++	a, ok := rt.cfg.Aliases[lower]
+ 	if !ok || a.Backend != backendM5 || a.Fallback == "" {
+ 		return "", false
+ 	}
+@@ -293,7 +298,7 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 	} else {
+ 		r.Header.Del(hopHeader)
+ 	}
+-	w.Header().Set("X-LLM-Router-Backend", backendRTX)
+-	w.Header().Set("X-LLM-Router-Model", fallback)
++	w.Header()[routerBackendHeader] = []string{backendRTX}
++	w.Header()[routerModelHeader] = []string{fallback}
+ 	rt.proxyFor(backendRTX).ServeHTTP(w, r)
+ }
+diff --git a/appliance/router/cmd/llm-router/main.go b/appliance/router/cmd/llm-router/main.go
+index fb919fe..8150d3f 100644
+--- a/appliance/router/cmd/llm-router/main.go
++++ b/appliance/router/cmd/llm-router/main.go
+@@ -112,6 +112,8 @@ type Router struct {
+ 	cacheAt  time.Time
+ 	cacheRTX backendStatus
+ 	cacheM5  backendStatus
++
++	aliasDecisions map[string]aliasDecision
+ }
+ 
+ func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
+@@ -165,12 +167,17 @@ func NewRouter(cfg Config) (*Router, error) {
+ 	} else {
+ 		m5DialTimeout = time.Second
+ 	}
+-	return &Router{
++	rt := &Router{
+ 		cfg:     cfg,
+ 		client:  &http.Client{Timeout: time.Duration(cfg.ProbeTimeoutMs) * time.Millisecond},
+ 		rtxProx: newProxyWithDialTimeout(rtx, backendRTX, rtxDialTimeout),
+ 		m5Prox:  newProxyWithDialTimeout(m5, backendM5, m5DialTimeout),
+-	}, nil
++	}
++	rt.aliasDecisions = make(map[string]aliasDecision, len(cfg.Aliases))
++	for name, a := range cfg.Aliases {
++		rt.aliasDecisions[name] = precomputeAliasDecision(strings.ToLower(name), a)
++	}
++	return rt, nil
+ }
+ 
+ func writeErr(w http.ResponseWriter, code int, msg, typ string) {
+@@ -291,9 +298,15 @@ func containsFold(list []string, s string) bool {
+ // that allow fallback.
+ func (rt *Router) route(model string, rtxModels, m5Models []string, m5Online bool) decision {
+ 	name := strings.TrimSpace(model)
+-	lower := strings.ToLower(name)
++	return rt.routeLower(name, strings.ToLower(name), rtxModels, m5Models, m5Online)
++}
+ 
++func (rt *Router) routeLower(name, lower string, rtxModels, m5Models []string, m5Online bool) decision {
+ 	if a, ok := rt.cfg.Aliases[lower]; ok {
++		d, cached := rt.cachedAliasDecision(lower, a)
++		if !cached {
++			d = precomputeAliasDecision(lower, a)
++		}
+ 		if a.Backend == backendM5 {
+ 			if m5Online {
+ 				m := a.Model
+@@ -303,14 +316,11 @@ func (rt *Router) route(model string, rtxModels, m5Models []string, m5Online boo
+ 				if m == "" && len(m5Models) > 0 {
+ 					m = m5Models[0]
+ 				}
+-				return decision{backendM5, m, "alias " + lower + " -> m5"}
++				return decision{backendM5, m, d.m5OnlineReason}
+ 			}
+-			if a.Fallback != "" {
+-				return decision{backendRTX, a.Fallback, "alias " + lower + ": m5 offline, fallback -> rtx/" + a.Fallback}
+-			}
+-			return decision{backendM5, a.Model, "alias " + lower + " -> m5 (offline)"}
++			return d.m5Offline
+ 		}
+-		return decision{backendRTX, a.Model, "alias " + lower + " -> rtx/" + a.Model}
++		return d.rtx
+ 	}
+ 
+ 	for _, p := range []string{"rtx/", "rtx:"} {
+@@ -344,6 +354,12 @@ func (rt *Router) route(model string, rtxModels, m5Models []string, m5Online boo
+ const hopHeader = "X-LLM-Router-Hop"
+ const localHeader = "X-LLM-Router-Local"
+ 
++// Canonical map keys avoid Header.Set's per-call canonicalization allocation.
++const (
++	routerBackendHeader = "X-Llm-Router-Backend"
++	routerModelHeader   = "X-Llm-Router-Model"
++)
++
+ // isRemote reports whether backend is reached over Tailscale from this node.
+ func (rt *Router) isRemote(backend string) bool {
+ 	if rt.cfg.Node == "mac" {
+@@ -415,15 +431,17 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	model := parsed.model
++	name := strings.TrimSpace(model)
++	lower := strings.ToLower(name)
+ 
+ 	var rtxSt, m5St backendStatus
+-	d, rtxOnly := rt.rtxOnlyDecision(model)
++	d, rtxOnly := rt.rtxOnlyDecisionLower(name, lower)
+ 	if !rtxOnly {
+ 		rtxSt, m5St = rt.statuses(r.Context())
+-		d = rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
++		d = rt.routeLower(name, lower, rtxSt.Models, m5St.Models, m5St.OK)
+ 	}
+ 
+-	if r.Header.Get(hopHeader) != "" && rt.isRemote(d.Backend) {
++	if incomingHop != "" && rt.isRemote(d.Backend) {
+ 		writeErr(w, http.StatusLoopDetected,
+ 			fmt.Sprintf("routing loop prevented: model %q already crossed from the peer router and would be sent back to %s", model, d.Backend),
+ 			"routing_loop")
+@@ -444,9 +462,11 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
+ 	body = parsed.body
+ 
+ 	log.Printf("%s model=%q -> %s/%s (%s)", r.URL.Path, model, d.Backend, d.Model, d.Reason)
+-	w.Header().Set("X-LLM-Router-Backend", d.Backend)
++	// These keys are already canonical; direct assignment avoids Header.Set's
++	// canonicalization path while preserving the same wire representation.
++	w.Header()[routerBackendHeader] = []string{d.Backend}
+ 	if d.Model != "" {
+-		w.Header().Set("X-LLM-Router-Model", d.Model)
++		w.Header()[routerModelHeader] = []string{d.Model}
+ 	}
+ 	r.Body = io.NopCloser(bytes.NewReader(body))
+ 	r.ContentLength = int64(len(body))
+@@ -458,7 +478,7 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
+ 		r.Header.Del(hopHeader)
+ 	}
+ 	if d.Backend == backendM5 {
+-		if fallback, ok := rt.m5AliasFallback(model); ok {
++		if fallback, ok := rt.m5AliasFallbackLower(lower); ok {
+ 			rt.serveM5Alias(w, r, parsed, model, fallback, incomingHop)
+ 			return
+ 		}
+diff --git a/appliance/router/cmd/llm-router/rtx_fast.go b/appliance/router/cmd/llm-router/rtx_fast.go
+index eb228af..ee248e9 100644
+--- a/appliance/router/cmd/llm-router/rtx_fast.go
++++ b/appliance/router/cmd/llm-router/rtx_fast.go
+@@ -7,14 +7,19 @@ import "strings"
+ // for model discovery and fallback decisions.
+ func (rt *Router) rtxOnlyDecision(model string) (decision, bool) {
+ 	name := strings.TrimSpace(model)
+-	lower := strings.ToLower(name)
++	return rt.rtxOnlyDecisionLower(name, strings.ToLower(name))
++}
+ 
++func (rt *Router) rtxOnlyDecisionLower(name, lower string) (decision, bool) {
+ 	if a, ok := rt.cfg.Aliases[lower]; ok {
+ 		if a.Backend == backendM5 {
+ 			return decision{}, false
+ 		}
+ 		// route treats every non-m5 alias as an rtx alias.
+-		return decision{backendRTX, a.Model, "alias " + lower + " -> rtx/" + a.Model}, true
++		if d, ok := rt.cachedAliasDecision(lower, a); ok {
++			return d.rtx, true
++		}
++		return precomputeAliasDecision(lower, a).rtx, true
+ 	}
+ 
+ 	for _, p := range []string{"rtx/", "rtx:"} {
