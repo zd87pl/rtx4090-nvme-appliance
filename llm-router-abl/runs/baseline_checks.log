@@ -1,0 +1,46 @@
+== go vet
+== go test
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	0.015s
+== go test -race
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	1.048s
+== darwin build
+== black-box gates + benchmark
+gates: ok
+{
+ "candidate": {
+  "ttft_overhead_p50_us": 147.779,
+  "ttft_overhead_p99_us": 784.9440000000001,
+  "ttft_routed_p50_us": 238.475,
+  "ttft_routed_p99_us": 1300.545,
+  "ttft_direct_p50_us": 90.696,
+  "stream_events_per_s": 2226364.755217341,
+  "direct_stream_events_per_s": 2689260.865335234,
+  "stream_throughput_ratio": 0.8278723659408957,
+  "concurrent_req_per_s": 11312.060638018249,
+  "failover_ms": {
+   "down_immediate": 8000,
+   "local_while_asleep": 2501.932,
+   "sleep_after_idle": 2502.17,
+   "sleep_immediate": 8000,
+   "wan_after_idle": 151.056
+  },
+  "failover_ok": {
+   "down_immediate": false,
+   "local_while_asleep": true,
+   "sleep_after_idle": true,
+   "sleep_immediate": false,
+   "wan_after_idle": true
+  },
+  "failover_gmean_ms": 2271.862556278124
+ },
+ "ratio": 1,
+ "weights": {
+  "failover": 0.4,
+  "req_rate": 0.1,
+  "stream": 0.15,
+  "ttft_p50": 0.2,
+  "ttft_p99": 0.15
+ }
+}
+RATIO=1.00000
+METRIC=100.0000
