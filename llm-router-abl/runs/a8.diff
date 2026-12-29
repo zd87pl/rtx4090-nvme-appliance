@@ -1,0 +1,222 @@
+diff --git a/appliance/router/cmd/llm-router/failover.go b/appliance/router/cmd/llm-router/failover.go
+index 1f0b287..4cff0e6 100644
+--- a/appliance/router/cmd/llm-router/failover.go
++++ b/appliance/router/cmd/llm-router/failover.go
+@@ -9,6 +9,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"strings"
++	"sync"
+ 	"time"
+ )
+ 
+@@ -46,21 +47,77 @@ func isConnectionFailure(err error) bool {
+ // first response byte from a failure after streaming has started.
+ type trackingResponseWriter struct {
+ 	http.ResponseWriter
+-	wrote bool
++	mu         sync.Mutex
++	wrote      bool
++	headerCh   chan struct{}
++	headerOnce sync.Once
++}
++
++// markWrote records the first response write and notifies the header waiter.
++// The once keeps the per-chunk streaming path to a sync.Once fast path.
++func (w *trackingResponseWriter) markWrote() {
++	w.headerOnce.Do(func() {
++		w.mu.Lock()
++		w.wrote = true
++		if w.headerCh != nil {
++			close(w.headerCh)
++		}
++		w.mu.Unlock()
++	})
++}
++
++func (w *trackingResponseWriter) hasWritten() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.wrote
++}
++
++// suppressAbort reports whether an error caused by our probe cancellation
++// should be hidden so the fallback can write the response instead.
++func (w *trackingResponseWriter) suppressAbort(abort <-chan struct{}) bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.wrote {
++		return false
++	}
++	select {
++	case <-abort:
++		return true
++	default:
++		return false
++	}
++}
++
++// cancelIfNoHeaders cancels the attempt only if no response headers won the
++// race with the failed probe.
++func (w *trackingResponseWriter) cancelIfNoHeaders(abort chan struct{}, cancel context.CancelFunc) bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.wrote {
++		return false
++	}
++	select {
++	case <-abort:
++		return false
++	default:
++	}
++	close(abort)
++	cancel()
++	return true
+ }
+ 
+ func (w *trackingResponseWriter) WriteHeader(status int) {
+-	w.wrote = true
++	w.markWrote()
+ 	w.ResponseWriter.WriteHeader(status)
+ }
+ 
+ func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+-	w.wrote = true
++	w.markWrote()
+ 	return w.ResponseWriter.Write(p)
+ }
+ 
+ func (w *trackingResponseWriter) Flush() {
+-	w.wrote = true
++	w.markWrote()
+ 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+ 		f.Flush()
+ 	}
+@@ -93,16 +150,24 @@ func (rt *Router) markM5Offline(err error) {
+ 
+ // serveM5Alias proxies an M5 alias request and, if the connection fails before
+ // any response is written, retries the same request on rtx with the fallback
+-// model. The proxy is copied per request so the shared proxy remains unchanged.
++// model. A remote peer that accepts a request but never returns headers gets a
++// health probe after one second; only a failed probe cancels that attempt.
++// The proxy is copied per request so the shared proxy remains unchanged.
+ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed requestPayload, model, fallback, incomingHop string) {
+ 	base := rt.m5Prox
+ 	proxy := *base
+-	tracked := &trackingResponseWriter{ResponseWriter: w}
++	tracked := &trackingResponseWriter{ResponseWriter: w, headerCh: make(chan struct{})}
+ 	failed := false
+ 	var proxyErr error
++	abort := make(chan struct{})
+ 
+ 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+-		if !tracked.wrote && isConnectionFailure(err) {
++		if tracked.suppressAbort(abort) {
++			failed = true
++			proxyErr = errors.New("m5 health probe failed")
++			return
++		}
++		if !tracked.hasWritten() && isConnectionFailure(err) {
+ 			failed = true
+ 			proxyErr = err
+ 			return
+@@ -113,7 +178,98 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 		}
+ 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("m5 backend unreachable: %v", err), "upstream_unreachable")
+ 	}
+-	proxy.ServeHTTP(tracked, r)
++
++	if !rt.isRemote(backendM5) {
++		proxy.ServeHTTP(tracked, r)
++	} else {
++		ctx, cancel := context.WithCancel(r.Context())
++		defer cancel()
++		proxyReq := r.WithContext(ctx)
++		done := make(chan struct{})
++		go func() {
++			proxy.ServeHTTP(tracked, proxyReq)
++			close(done)
++		}()
++
++		timer := time.NewTimer(time.Second)
++		timeout := timer.C
++		headers := tracked.headerCh
++	wait:
++		for {
++			select {
++			case <-done:
++				break wait
++			case <-headers:
++				headers = nil
++				timeout = nil
++				if !timer.Stop() {
++					select {
++					case <-timer.C:
++					default:
++					}
++				}
++			case <-timeout:
++				timeout = nil
++				// Prefer a response or an already-completed attempt over starting
++				// a probe when both events become ready together.
++				select {
++				case <-done:
++					break wait
++				case <-headers:
++					headers = nil
++					continue
++				default:
++				}
++
++				probeTimeout := time.Duration(rt.cfg.ProbeTimeoutMs) * time.Millisecond
++				if probeTimeout < time.Second {
++					probeTimeout = time.Second
++				}
++				probeCtx, probeCancel := context.WithTimeout(r.Context(), probeTimeout)
++				st := rt.probe(probeCtx, rt.cfg.M5Upstream, backendM5)
++				probeCancel()
++				if st.OK || r.Context().Err() != nil {
++					// A healthy peer may be loading a cold model for minutes.
++					continue
++				}
++
++				// Headers may have arrived while the probe was in flight.
++				select {
++				case <-headers:
++					headers = nil
++					continue
++				default:
++				}
++				select {
++				case <-done:
++					break wait
++				default:
++				}
++				tracked.cancelIfNoHeaders(abort, cancel)
++				<-done
++				break wait
++			}
++		}
++		if !timer.Stop() {
++			select {
++			case <-timer.C:
++			default:
++			}
++		}
++	}
++
++	// ReverseProxy normally reports the cancellation through ErrorHandler. Keep
++	// a final check for custom transports which return without that hook.
++	if !failed {
++		select {
++		case <-abort:
++			if !tracked.hasWritten() {
++				failed = true
++				proxyErr = errors.New("m5 health probe failed")
++			}
++		default:
++		}
++	}
+ 	if !failed {
+ 		return
+ 	}
