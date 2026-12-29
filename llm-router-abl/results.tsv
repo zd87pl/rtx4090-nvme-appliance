@@ -1,2 +1,3 @@
 commit	attempt_id	status	metric	ratio	ttft_p50_us	ttft_p99_us	stream_kev_s	req_s	failover_ms	secs	summary
 4d1bbc2	baseline	baseline	100.00	1.0000	148	785	2226	11312	2272	20	Unmodified llm-router from feat/unified-tailscale-llm-router
+3a2e01d	a1	keep	136.20	1.3620	152	766	2304	11479	1039	148	Added an rtx-only decision fast path so rtx aliases, rtx prefixes, and configured rtx models bypass blocking health probes while preserving existing routing behavior for all other requests.
