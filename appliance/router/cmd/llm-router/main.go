@@ -391,6 +391,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
+	incomingHop := r.Header.Get(hopHeader)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable", "invalid_request_error")
@@ -451,6 +452,12 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(hopHeader, rt.cfg.Node)
 	} else {
 		r.Header.Del(hopHeader)
+	}
+	if d.Backend == backendM5 {
+		if fallback, ok := rt.m5AliasFallback(model); ok {
+			rt.serveM5Alias(w, r, payload, model, fallback, incomingHop)
+			return
+		}
 	}
 	rt.proxyFor(d.Backend).ServeHTTP(w, r)
 }
