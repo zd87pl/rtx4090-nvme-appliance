@@ -64,7 +64,7 @@ func defaultConfig(node string) Config {
 		Node:           node,
 		FallbackModel:  "qwen3-coder-30b",
 		RTXModels:      []string{"qwen3-coder-30b", "deepseek-v4.1-flash"},
-		ProbeTimeoutMs: 2500,
+		ProbeTimeoutMs: 1000,
 		MaxBodyBytes:   64 << 20,
 		HealthCacheMs:  3000,
 		Aliases: map[string]Alias{
@@ -115,6 +115,10 @@ type Router struct {
 }
 
 func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
+	return newProxyWithDialTimeout(target, name, 5*time.Second)
+}
+
+func newProxyWithDialTimeout(target *url.URL, name string, dialTimeout time.Duration) *httputil.ReverseProxy {
 	p := httputil.NewSingleHostReverseProxy(target)
 	orig := p.Director
 	p.Director = func(r *http.Request) {
@@ -125,7 +129,7 @@ func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
 	p.FlushInterval = -1
 	p.Transport = &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Minute, // frontier models can take minutes to load
@@ -147,17 +151,23 @@ func NewRouter(cfg Config) (*Router, error) {
 	if err != nil || m5.Host == "" {
 		return nil, fmt.Errorf("invalid m5_upstream %q", cfg.M5Upstream)
 	}
-	if cfg.ProbeTimeoutMs <= 0 {
-		cfg.ProbeTimeoutMs = 2500
+	if cfg.ProbeTimeoutMs < 1000 {
+		cfg.ProbeTimeoutMs = 1000
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 64 << 20
 	}
+	rtxDialTimeout, m5DialTimeout := 5*time.Second, 5*time.Second
+	if cfg.Node == "mac" {
+		rtxDialTimeout = time.Second
+	} else {
+		m5DialTimeout = time.Second
+	}
 	return &Router{
 		cfg:     cfg,
 		client:  &http.Client{Timeout: time.Duration(cfg.ProbeTimeoutMs) * time.Millisecond},
-		rtxProx: newProxy(rtx, backendRTX),
-		m5Prox:  newProxy(m5, backendM5),
+		rtxProx: newProxyWithDialTimeout(rtx, backendRTX, rtxDialTimeout),
+		m5Prox:  newProxyWithDialTimeout(m5, backendM5, m5DialTimeout),
 	}, nil
 }
 
