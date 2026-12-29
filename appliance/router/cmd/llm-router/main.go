@@ -108,10 +108,11 @@ type Router struct {
 	rtxProx *httputil.ReverseProxy
 	m5Prox  *httputil.ReverseProxy
 
-	mu       sync.Mutex
-	cacheAt  time.Time
-	cacheRTX backendStatus
-	cacheM5  backendStatus
+	mu         sync.Mutex
+	cacheAt    time.Time
+	cacheRTX   backendStatus
+	cacheM5    backendStatus
+	refreshing bool
 }
 
 func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
@@ -246,22 +247,26 @@ func (rt *Router) probe(ctx context.Context, base, side string) backendStatus {
 
 func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
 	rt.mu.Lock()
-	if !rt.cacheAt.IsZero() && time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
-		a, b := rt.cacheRTX, rt.cacheM5
-		rt.mu.Unlock()
-		return a, b
+	if !rt.cacheAt.IsZero() {
+		if time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
+			a, b := rt.cacheRTX, rt.cacheM5
+			rt.mu.Unlock()
+			return a, b
+		}
+		if rt.cfg.HealthCacheMs > 0 && !rt.refreshing {
+			// Serve the last known state while one detached refresh runs. Besides
+			// avoiding request latency, this prevents a probe stampede after expiry.
+			rt.refreshing = true
+			cacheAt := rt.cacheAt
+			a, b := rt.cacheRTX, rt.cacheM5
+			rt.mu.Unlock()
+			go rt.refreshStatuses(cacheAt)
+			return a, b
+		}
 	}
 	rt.mu.Unlock()
 
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)
-	defer cancel()
-	var a, b backendStatus
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()
-	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()
-	wg.Wait()
-
+	a, b := rt.probeStatuses(ctx)
 	rt.mu.Lock()
 	rt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b
 	rt.mu.Unlock()
