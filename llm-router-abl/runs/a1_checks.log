@@ -1,0 +1,79 @@
+== go vet
+== go test
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	0.014s
+== go test -race
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	1.042s
+== darwin build
+== black-box gates + benchmark
+gates: ok
+{
+ "candidate": {
+  "ttft_overhead_p50_us": 151.946,
+  "ttft_overhead_p99_us": 766.1400000000001,
+  "ttft_routed_p50_us": 240.358,
+  "ttft_routed_p99_us": 1297.515,
+  "ttft_direct_p50_us": 88.412,
+  "stream_events_per_s": 2303697.10990399,
+  "direct_stream_events_per_s": 2794053.869183969,
+  "stream_throughput_ratio": 0.8244998907543637,
+  "concurrent_req_per_s": 11479.38492594613,
+  "failover_ms": {
+   "down_immediate": 8000,
+   "local_while_asleep": 0.66,
+   "sleep_after_idle": 2501.229,
+   "sleep_immediate": 8000,
+   "wan_after_idle": 151.278
+  },
+  "failover_ok": {
+   "down_immediate": false,
+   "local_while_asleep": true,
+   "sleep_after_idle": true,
+   "sleep_immediate": false,
+   "wan_after_idle": true
+  },
+  "failover_gmean_ms": 1039.000703415938
+ },
+ "components": {
+  "failover": 2.187257225151605,
+  "req_rate": 0.9986049139372576,
+  "stream": 0.998941235206395,
+  "ttft_p50": 0.9856264725626209,
+  "ttft_p99": 0.9902184979246611
+ },
+ "ratio": 1.36123288410928,
+ "reference": {
+  "ttft_overhead_p50_us": 149.762,
+  "ttft_overhead_p99_us": 758.646,
+  "ttft_routed_p50_us": 238.174,
+  "ttft_routed_p99_us": 1290.021,
+  "ttft_direct_p50_us": 88.412,
+  "stream_events_per_s": 2306138.768441183,
+  "direct_stream_events_per_s": 2794053.869183969,
+  "stream_throughput_ratio": 0.8253737674408953,
+  "concurrent_req_per_s": 11495.422029004136,
+  "failover_ms": {
+   "down_immediate": 8000,
+   "local_while_asleep": 2502.067,
+   "sleep_after_idle": 2502.045,
+   "sleep_immediate": 8000,
+   "wan_after_idle": 151.288
+  },
+  "failover_ok": {
+   "down_immediate": false,
+   "local_while_asleep": true,
+   "sleep_after_idle": true,
+   "sleep_immediate": false,
+   "wan_after_idle": true
+  },
+  "failover_gmean_ms": 2272.5617954841105
+ },
+ "weights": {
+  "failover": 0.4,
+  "req_rate": 0.1,
+  "stream": 0.15,
+  "ttft_p50": 0.2,
+  "ttft_p99": 0.15
+ }
+}
+RATIO=1.36123
+METRIC=136.1230

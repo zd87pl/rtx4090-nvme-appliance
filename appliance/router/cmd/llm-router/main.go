@@ -64,7 +64,7 @@ func defaultConfig(node string) Config {
 		Node:           node,
 		FallbackModel:  "qwen3-coder-30b",
 		RTXModels:      []string{"qwen3-coder-30b", "deepseek-v4.1-flash"},
-		ProbeTimeoutMs: 2500,
+		ProbeTimeoutMs: 1000,
 		MaxBodyBytes:   64 << 20,
 		HealthCacheMs:  3000,
 		Aliases: map[string]Alias{
@@ -108,13 +108,18 @@ type Router struct {
 	rtxProx *httputil.ReverseProxy
 	m5Prox  *httputil.ReverseProxy
 
-	mu       sync.Mutex
-	cacheAt  time.Time
-	cacheRTX backendStatus
-	cacheM5  backendStatus
+	mu         sync.Mutex
+	cacheAt    time.Time
+	cacheRTX   backendStatus
+	cacheM5    backendStatus
+	refreshing bool
 }
 
 func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
+	return newProxyWithDialTimeout(target, name, 5*time.Second)
+}
+
+func newProxyWithDialTimeout(target *url.URL, name string, dialTimeout time.Duration) *httputil.ReverseProxy {
 	p := httputil.NewSingleHostReverseProxy(target)
 	orig := p.Director
 	p.Director = func(r *http.Request) {
@@ -123,10 +128,12 @@ func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
 	}
 	// Flush immediately so SSE tokens are delivered as they are produced.
 	p.FlushInterval = -1
+	p.BufferPool = newSyncBufferPool()
 	p.Transport = &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Minute, // frontier models can take minutes to load
 		DisableCompression:    true,
@@ -147,17 +154,23 @@ func NewRouter(cfg Config) (*Router, error) {
 	if err != nil || m5.Host == "" {
 		return nil, fmt.Errorf("invalid m5_upstream %q", cfg.M5Upstream)
 	}
-	if cfg.ProbeTimeoutMs <= 0 {
-		cfg.ProbeTimeoutMs = 2500
+	if cfg.ProbeTimeoutMs < 1000 {
+		cfg.ProbeTimeoutMs = 1000
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 64 << 20
 	}
+	rtxDialTimeout, m5DialTimeout := 5*time.Second, 5*time.Second
+	if cfg.Node == "mac" {
+		rtxDialTimeout = time.Second
+	} else {
+		m5DialTimeout = time.Second
+	}
 	return &Router{
 		cfg:     cfg,
 		client:  &http.Client{Timeout: time.Duration(cfg.ProbeTimeoutMs) * time.Millisecond},
-		rtxProx: newProxy(rtx, backendRTX),
-		m5Prox:  newProxy(m5, backendM5),
+		rtxProx: newProxyWithDialTimeout(rtx, backendRTX, rtxDialTimeout),
+		m5Prox:  newProxyWithDialTimeout(m5, backendM5, m5DialTimeout),
 	}, nil
 }
 
@@ -234,22 +247,26 @@ func (rt *Router) probe(ctx context.Context, base, side string) backendStatus {
 
 func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
 	rt.mu.Lock()
-	if !rt.cacheAt.IsZero() && time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
-		a, b := rt.cacheRTX, rt.cacheM5
-		rt.mu.Unlock()
-		return a, b
+	if !rt.cacheAt.IsZero() {
+		if time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
+			a, b := rt.cacheRTX, rt.cacheM5
+			rt.mu.Unlock()
+			return a, b
+		}
+		if rt.cfg.HealthCacheMs > 0 && !rt.refreshing {
+			// Serve the last known state while one detached refresh runs. Besides
+			// avoiding request latency, this prevents a probe stampede after expiry.
+			rt.refreshing = true
+			cacheAt := rt.cacheAt
+			a, b := rt.cacheRTX, rt.cacheM5
+			rt.mu.Unlock()
+			go rt.refreshStatuses(cacheAt)
+			return a, b
+		}
 	}
 	rt.mu.Unlock()
 
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)
-	defer cancel()
-	var a, b backendStatus
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()
-	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()
-	wg.Wait()
-
+	a, b := rt.probeStatuses(ctx)
 	rt.mu.Lock()
 	rt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b
 	rt.mu.Unlock()
@@ -391,25 +408,25 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
+	incomingHop := r.Header.Get(hopHeader)
+	body, err := readRequestBody(w, r, rt.cfg.MaxBodyBytes)
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable", "invalid_request_error")
 		return
 	}
-	var payload map[string]json.RawMessage
-	model := ""
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := json.Unmarshal(body, &payload); err != nil {
-			writeErr(w, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error")
-			return
-		}
-		if raw, ok := payload["model"]; ok {
-			_ = json.Unmarshal(raw, &model)
-		}
+	parsed, err := parseRequestPayload(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error")
+		return
 	}
+	model := parsed.model
 
-	rtxSt, m5St := rt.statuses(r.Context())
-	d := rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
+	var rtxSt, m5St backendStatus
+	d, rtxOnly := rt.rtxOnlyDecision(model)
+	if !rtxOnly {
+		rtxSt, m5St = rt.statuses(r.Context())
+		d = rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
+	}
 
 	if r.Header.Get(hopHeader) != "" && rt.isRemote(d.Backend) {
 		writeErr(w, http.StatusLoopDetected,
@@ -426,13 +443,10 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if d.Model != "" && d.Model != model && payload != nil {
-		enc, _ := json.Marshal(d.Model)
-		payload["model"] = enc
-		if nb, err := json.Marshal(payload); err == nil {
-			body = nb
-		}
+	if d.Model != "" && d.Model != model && parsed.object {
+		parsed = parsed.withModel(d.Model)
 	}
+	body = parsed.body
 
 	log.Printf("%s model=%q -> %s/%s (%s)", r.URL.Path, model, d.Backend, d.Model, d.Reason)
 	w.Header().Set("X-LLM-Router-Backend", d.Backend)
@@ -447,6 +461,12 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(hopHeader, rt.cfg.Node)
 	} else {
 		r.Header.Del(hopHeader)
+	}
+	if d.Backend == backendM5 {
+		if fallback, ok := rt.m5AliasFallback(model); ok {
+			rt.serveM5Alias(w, r, parsed, model, fallback, incomingHop)
+			return
+		}
 	}
 	rt.proxyFor(d.Backend).ServeHTTP(w, r)
 }

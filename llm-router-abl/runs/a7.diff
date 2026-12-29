@@ -1,0 +1,81 @@
+diff --git a/appliance/router/cmd/llm-router/failover.go b/appliance/router/cmd/llm-router/failover.go
+index 1f0b287..ebe9739 100644
+--- a/appliance/router/cmd/llm-router/failover.go
++++ b/appliance/router/cmd/llm-router/failover.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"strconv"
+ 	"strings"
+ 	"time"
+ )
+@@ -130,7 +131,7 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 	nb := parsed.body
+ 	r.Body = io.NopCloser(bytes.NewReader(nb))
+ 	r.ContentLength = int64(len(nb))
+-	r.Header.Set("Content-Length", fmt.Sprint(len(nb)))
++	r.Header.Set("Content-Length", strconv.Itoa(len(nb)))
+ 	r.Header.Del("Accept-Encoding")
+ 	if rt.isRemote(backendRTX) {
+ 		r.Header.Set(hopHeader, rt.cfg.Node)
+diff --git a/appliance/router/cmd/llm-router/main.go b/appliance/router/cmd/llm-router/main.go
+index fb919fe..0f7909b 100644
+--- a/appliance/router/cmd/llm-router/main.go
++++ b/appliance/router/cmd/llm-router/main.go
+@@ -24,6 +24,7 @@ import (
+ 	"os"
+ 	"os/signal"
+ 	"sort"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"syscall"
+@@ -443,14 +444,14 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	body = parsed.body
+ 
+-	log.Printf("%s model=%q -> %s/%s (%s)", r.URL.Path, model, d.Backend, d.Model, d.Reason)
++	logRoute(r.URL.Path, model, d.Backend, d.Model, d.Reason)
+ 	w.Header().Set("X-LLM-Router-Backend", d.Backend)
+ 	if d.Model != "" {
+ 		w.Header().Set("X-LLM-Router-Model", d.Model)
+ 	}
+ 	r.Body = io.NopCloser(bytes.NewReader(body))
+ 	r.ContentLength = int64(len(body))
+-	r.Header.Set("Content-Length", fmt.Sprint(len(body)))
++	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+ 	r.Header.Del("Accept-Encoding")
+ 	if rt.isRemote(d.Backend) {
+ 		r.Header.Set(hopHeader, rt.cfg.Node)
+diff --git a/appliance/router/cmd/llm-router/route_log.go b/appliance/router/cmd/llm-router/route_log.go
+new file mode 100644
+index 0000000..d042492
+--- /dev/null
++++ b/appliance/router/cmd/llm-router/route_log.go
+@@ -0,0 +1,25 @@
++package main
++
++import (
++	"log"
++	"strconv"
++	"strings"
++)
++
++// logRoute builds the per-request line directly, avoiding Printf's formatting
++// and intermediate argument allocations.
++func logRoute(path, model, backend, upstreamModel, reason string) {
++	var b strings.Builder
++	b.Grow(len(path) + len(model) + len(backend) + len(upstreamModel) + len(reason) + 32)
++	b.WriteString(path)
++	b.WriteString(" model=")
++	b.WriteString(strconv.Quote(model))
++	b.WriteString(" -> ")
++	b.WriteString(backend)
++	b.WriteByte('/')
++	b.WriteString(upstreamModel)
++	b.WriteString(" (")
++	b.WriteString(reason)
++	b.WriteByte(')')
++	log.Print(b.String())
++}

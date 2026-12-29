@@ -1,0 +1,69 @@
+{
+ "candidate": {
+  "ttft_overhead_p50_us": 82.847,
+  "ttft_overhead_p99_us": 297.90099999999995,
+  "ttft_routed_p50_us": 171.845,
+  "ttft_routed_p99_us": 838.948,
+  "ttft_direct_p50_us": 88.998,
+  "stream_events_per_s": 2336150.9503936595,
+  "direct_stream_events_per_s": 2810284.1293858327,
+  "stream_throughput_ratio": 0.8312863905701267,
+  "concurrent_req_per_s": 16364.967411980128,
+  "failover_ms": {
+   "down_immediate": 0.315,
+   "local_while_asleep": 0.492,
+   "sleep_after_idle": 1000.64,
+   "sleep_immediate": 8000,
+   "wan_after_idle": 150.61
+  },
+  "failover_ok": {
+   "down_immediate": true,
+   "local_while_asleep": true,
+   "sleep_after_idle": true,
+   "sleep_immediate": false,
+   "wan_after_idle": true
+  },
+  "failover_gmean_ms": 313.20762960911384
+ },
+ "components": {
+  "failover": 1.0000684963585296,
+  "req_rate": 1.2528858725071872,
+  "stream": 1.0008123721580935,
+  "ttft_p50": 1.1345250884159959,
+  "ttft_p99": 1.0850685294779137
+ },
+ "ratio": 1.062031371583546,
+ "reference": {
+  "ttft_overhead_p50_us": 93.992,
+  "ttft_overhead_p99_us": 323.24299999999994,
+  "ttft_routed_p50_us": 182.99,
+  "ttft_routed_p99_us": 864.29,
+  "ttft_direct_p50_us": 88.998,
+  "stream_events_per_s": 2334254.6668923763,
+  "direct_stream_events_per_s": 2810284.1293858327,
+  "stream_throughput_ratio": 0.8306116248119405,
+  "concurrent_req_per_s": 13061.818136101818,
+  "failover_ms": {
+   "down_immediate": 0.351,
+   "local_while_asleep": 0.329,
+   "sleep_after_idle": 1000.903,
+   "sleep_immediate": 8000,
+   "wan_after_idle": 150.622
+  },
+  "failover_ok": {
+   "down_immediate": true,
+   "local_while_asleep": true,
+   "sleep_after_idle": true,
+   "sleep_immediate": false,
+   "wan_after_idle": true
+  },
+  "failover_gmean_ms": 313.22908319120575
+ },
+ "weights": {
+  "failover": 0.4,
+  "req_rate": 0.1,
+  "stream": 0.15,
+  "ttft_p50": 0.2,
+  "ttft_p99": 0.15
+ }
+}

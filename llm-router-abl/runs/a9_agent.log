@@ -1,0 +1,62 @@
+[llm] 65s prompt=13999 cached=0 gen=1353 tg=39.2 finish=tool_calls
+--- turn 0
+[think] I need modify code. Should understand task a9 deduplicate concurrent health probes singleflight many simultaneous one probe round. Should preserve tests semantics HealthCacheMs=0 fresh synchronous health state, TestPeerRoutersNoLoop mutates fields use time. Previous a2 failed single-flight background refresh expired cached statuses preserving first-load and HCM=0 but want rtx model suggests impacted rtxOnly? Should focused correct change. Should inspect tests? Tools read files perhaps list unavailable. I can read known? Current source all. Should design.
+
+I need dedup concurrent health probes without background refresh likely in-flight dedup only. statuses currently lock check cache then unlock probe both goroutines. Multiple simultaneous expired cache each probe. Implement in-flight singleflight synchronous waiters, no background. HealthCacheMs=0 expects fresh synchronous health state: concurrent calls can share in-flight probe (fresh), sequential always fresh. Should avoid stale cache overwrites and mutation cfg at use time. Could add fields to Router in main.go: probing bool, probeWait chan struct{}, perhaps generation. statuses algorithm:
+
+func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
+ for {
+  rt.mu.Lock()
+  if cache valid ... return
+  if rt.probeDone != nil {
+    done := rt.probeDone
+    rt.mu.Unlock()
+    select {
+    case <-done:
+       // after wait, loop to read cache. But HCM=0 cache invalid immediately => would start another probe
+[say] I’ll add synchronous in-flight probe sharing: concurrent callers wait for the active probe round and receive its results, while sequential `HealthCacheMs=0` calls still probe fresh.
+[tool] edit {"file": "main.go", "old": "\tmu       sync.Mutex\n\tcacheAt  time.Time\n\tcacheRTX backendStatus\n\tcacheM5  backendStatus\n", "new": "\tmu        sync.Mutex\n\tcacheAt   time.Time\n\tcacheRTX  backendStatus\n\tcacheM5   backendStatus\n\tprobeCall *healthProbeCall\n"}
+[result] OK
+[llm] 2s prompt=4 cached=15351 gen=79 tg=39.1 finish=tool_calls
+--- turn 1
+[think] 
+[say] 
+[tool] create_file {"file": "health_probe.go", "content": "package main\n\n// healthProbeCall represents one synchronous probe round. Waiters receive the\n// same results without starting background refreshes or changing cache expiry.\ntype healthProbeCall struct {\n\tdone chan struct{}\n\trtx  backendStatus\n\tm5   backendStatus\n}\n"}
+[result] OK
+[llm] 17s prompt=4 cached=15433 gen=647 tg=38.6 finish=tool_calls
+--- turn 2
+[think] 
+[say] 
+[tool] edit {"file": "main.go", "old": "func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {\n\trt.mu.Lock()\n\tif !rt.cacheAt.IsZero() && time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {\n\t\ta, b := rt.cacheRTX, rt.cacheM5\n\t\trt.mu.Unlock()\n\t\treturn a, b\n\t}\n\trt.mu.Unlock()\n\n\tpctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)\n\tdefer cancel()\n\tvar a, b backendStatus\n\tvar wg sync.WaitGroup\n\twg.Add(2)\n\tgo func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()\n\tgo func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()\n\twg.Wait()\n\n\trt.mu.Lock()\n\trt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b\n\trt.mu.Unlock()\n\treturn a, b\n}\n", "new": "func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {\n\trt.mu.Lock()\n\tif !rt.cacheAt.IsZero() && time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {\n\t\ta, b := rt.cacheRTX, rt.cacheM5\n\t\trt.mu.Unlock()\n\t\treturn a, b\n\t}\n\tif call := rt.probeCall; call != nil {\n\t\trt.mu.Unlock()\n\t\t<-call.done\n\t\treturn call.rtx, call.m5\n\t}\n\tcall := &healthProbeCall{done: make(chan struct{})}\n\trt.probeCall = call\n\trt.mu.Unlock()\n\n\tpctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)\n\tdefer cancel()\n\tvar a, b backendStatus\n\tvar wg sync.WaitGroup\n\twg.Add(2)\n\tgo func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()\n\tgo func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()\n\twg.Wait()\n\n\trt.mu.Lock()\n\trt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b\n\tcall.rtx, call.m5 = a, b\n\trt.probeCall = nil\n\tclose(call.done)\n\trt.mu.Unlock()\n\treturn a, b\n}\n"}
+[result] OK
+[llm] 0s prompt=4 cached=16083 gen=10 tg=37.0 finish=tool_calls
+--- turn 3
+[think] Should check.
+[say] 
+[tool] check {}
+[result] PASS
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	0.015s
+
+[llm] 8s prompt=38 cached=16096 gen=310 tg=39.3 finish=tool_calls
+--- turn 4
+[think] Perhaps reason deeper hidden tests. I should ensure race and semantics. Check passes race? check says go test perhaps race. Could finish now. But task performance focused. Is implementation ideal? Potential issue tests expect fresh synchronous health state HCM=0 and concurrent calls each expect probe count? Requirement explicitly dedup concurrent so okay.
+
+Could optimize waiter context? no.
+
+Potential race detector call.rtx read after channel close safe. Yes.
+
+Potential deadlock if rt.probe calls statuses recursively? probe HTTP to own router? TestPeerRoutersNoLoop perhaps two routers probe each other localHeader avoids recursive statuses? handleModels localOnly true modelListScoped local only probe local backend, no statuses. Fine.
+
+Potential cfg mutation while probes active: reads rt.cfg at use time as before. New call pointer no issue.
+
+One concern previous a2 failed "want rtx/qwen3-coder-30b" likely background refresh caused rtxOnly fast path? Actually a2 summary single-flight background health refreshes expired cached statuses preserving synchronous first-load and HCM=0. Failure want rtx/qwen3-coder-30b perhaps tests expected model route after health state changes. My synchronous in-flight only avoids stale background. Good.
+
+Could use `defer` cleanup if panic not needed.
+
+Now finish with summary.
+[say] 
+[tool] finish {"summary": "Added synchronous single-flight health probe rounds so concurrent callers share one probe and its results, while preserving fresh sequential probes when HealthCacheMs=0."}
+[result] OK
+[final check] ok=True
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	0.015s
+

@@ -1,0 +1,9 @@
+== go vet
+== go test
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	0.014s
+== go test -race
+ok  	github.com/zd87pl/rtx4090-nvme-appliance/appliance/router/cmd/llm-router	1.042s
+== darwin build
+== black-box gates + benchmark
+GATE FAIL: route /v1/chat/completions "auto": got code=502 backend="" model="" err=<nil> body={"error":{"code":502,"message":"m5 backend (127.0.0.1:35435) unreachable: dial tcp 127.0.0.1:35435: connect: connection refused","type":"upstream_unreachable"},"type":"error"}
+; want rtx/qwen3-coder-30b
