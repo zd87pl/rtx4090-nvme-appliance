@@ -408,8 +408,12 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rtxSt, m5St := rt.statuses(r.Context())
-	d := rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
+	var rtxSt, m5St backendStatus
+	d, rtxOnly := rt.rtxOnlyDecision(model)
+	if !rtxOnly {
+		rtxSt, m5St = rt.statuses(r.Context())
+		d = rt.route(model, rtxSt.Models, m5St.Models, m5St.OK)
+	}
 
 	if r.Header.Get(hopHeader) != "" && rt.isRemote(d.Backend) {
 		writeErr(w, http.StatusLoopDetected,
