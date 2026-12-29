@@ -1,0 +1,87 @@
+{
+  "candidate": {
+    "taskset": "0,2,4,6,8,10,12,14",
+    "env": {
+      "GGML_CUDA_NO_PINNED": "1"
+    },
+    "cmake_args": [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DGGML_CUDA=ON",
+      "-DCMAKE_CUDA_ARCHITECTURES=89",
+      "-DGGML_CUDA_FORCE_CUBLAS=ON",
+      "-DGGML_LTO=OFF"
+    ],
+    "args": [
+      "--moe-cache-mib",
+      "15000",
+      "--moe-cache-cpu-share",
+      "1.0",
+      "-t",
+      "8",
+      "-fa",
+      "on",
+      "-c",
+      "32768",
+      "-np",
+      "1",
+      "-ub",
+      "512",
+      "-b",
+      "512",
+      "-ctk",
+      "q8_0",
+      "-ctv",
+      "q8_0",
+      "--spec-type",
+      "ngram-mod:n_max=6,n_min=2,ngram_size_n=8"
+    ]
+  },
+  "steps": {
+    "A_warm": {
+      "prompt_n": 104,
+      "prefill_tps": 23.426,
+      "pred_n": 32,
+      "decode_tps": 13.771,
+      "draft_n": null,
+      "draft_ok": null,
+      "unique_chars": 35,
+      "text_head": "# Speculative Decoding for MoE Inference: Technical Analysis\n\n## 1. Setting and the Central Claim\n\n**Baseline.** Autoregressive decoding of"
+    },
+    "B": {
+      "prompt_n": 91,
+      "prefill_tps": 29.269,
+      "pred_n": 64,
+      "decode_tps": 15.082,
+      "draft_n": null,
+      "draft_ok": null,
+      "unique_chars": 42,
+      "text_head": "## Technical analysis: CRISPR base editing safety\n\n### Central claim under examination\nCytosine and adenine base editors (CBEs/ABEs) achieve targeted single-nucleotide conversion without generating double-strand breaks (DSBs), but their saf"
+    },
+    "C": {
+      "prompt_n": 94,
+      "prefill_tps": 28.301,
+      "pred_n": 64,
+      "decode_tps": 14.609,
+      "draft_n": 12,
+      "draft_ok": 0,
+      "unique_chars": 49,
+      "text_head": "# Grid-Scale Sodium-Ion Batteries: Technical Analysis\n\n## 1. Key Mechanisms\n\n**Anode \u2014 hard carbon (HC).** Disordered, non-graphitizable carbon stores Na via two distinct modes: (i) surface/defect adsorption and pore filling at high potenti"
+    },
+    "D_code": {
+      "prompt_n": 126,
+      "prefill_tps": 24.862,
+      "pred_n": 96,
+      "decode_tps": 15.838,
+      "draft_n": null,
+      "draft_ok": null,
+      "unique_chars": 45,
+      "text_head": "# Refactored Ring-Buffer Staging Allocator\n\nBelow is a complete, idiomatic refactor. Key design decisions:\n\n- **`SlotState` enum** replaces the `bool` \u2014 makes aliasing bugs impossible to express.\n- **RAII guards** (`AcquireGuard`, `ReleaseG"
+    }
+  },
+  "load_s": 71.2,
+  "idle_vram_mib": 23181,
+  "peak_vram_mib": 23549,
+  "majflt_measured": 28144,
+  "read_mib_measured": 6239.0,
+  "metric": 17.8771
+}
