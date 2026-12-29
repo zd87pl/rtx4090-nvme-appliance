@@ -407,17 +407,12 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable", "invalid_request_error")
 		return
 	}
-	var payload map[string]json.RawMessage
-	model := ""
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := json.Unmarshal(body, &payload); err != nil {
-			writeErr(w, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error")
-			return
-		}
-		if raw, ok := payload["model"]; ok {
-			_ = json.Unmarshal(raw, &model)
-		}
+	parsed, err := parseRequestPayload(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error")
+		return
 	}
+	model := parsed.model
 
 	var rtxSt, m5St backendStatus
 	d, rtxOnly := rt.rtxOnlyDecision(model)
@@ -441,13 +436,10 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if d.Model != "" && d.Model != model && payload != nil {
-		enc, _ := json.Marshal(d.Model)
-		payload["model"] = enc
-		if nb, err := json.Marshal(payload); err == nil {
-			body = nb
-		}
+	if d.Model != "" && d.Model != model && parsed.object {
+		parsed = parsed.withModel(d.Model)
 	}
+	body = parsed.body
 
 	log.Printf("%s model=%q -> %s/%s (%s)", r.URL.Path, model, d.Backend, d.Model, d.Reason)
 	w.Header().Set("X-LLM-Router-Backend", d.Backend)
@@ -465,7 +457,7 @@ func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 	}
 	if d.Backend == backendM5 {
 		if fallback, ok := rt.m5AliasFallback(model); ok {
-			rt.serveM5Alias(w, r, payload, model, fallback, incomingHop)
+			rt.serveM5Alias(w, r, parsed, model, fallback, incomingHop)
 			return
 		}
 	}

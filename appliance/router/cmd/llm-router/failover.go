@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -95,7 +94,7 @@ func (rt *Router) markM5Offline(err error) {
 // serveM5Alias proxies an M5 alias request and, if the connection fails before
 // any response is written, retries the same request on rtx with the fallback
 // model. The proxy is copied per request so the shared proxy remains unchanged.
-func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, payload map[string]json.RawMessage, model, fallback, incomingHop string) {
+func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed requestPayload, model, fallback, incomingHop string) {
 	base := rt.m5Prox
 	proxy := *base
 	tracked := &trackingResponseWriter{ResponseWriter: w}
@@ -127,21 +126,8 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, payload m
 		return
 	}
 
-	if payload == nil {
-		payload = make(map[string]json.RawMessage)
-	}
-	enc, err := json.Marshal(fallback)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "could not rebuild fallback request: "+err.Error(), "upstream_unreachable")
-		return
-	}
-	payload["model"] = enc
-	nb, err := json.Marshal(payload)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "could not rebuild fallback request: "+err.Error(), "upstream_unreachable")
-		return
-	}
-
+	parsed = parsed.withModel(fallback)
+	nb := parsed.body
 	r.Body = io.NopCloser(bytes.NewReader(nb))
 	r.ContentLength = int64(len(nb))
 	r.Header.Set("Content-Length", fmt.Sprint(len(nb)))
