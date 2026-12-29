@@ -52,8 +52,10 @@ if [ "$HAS_SRC_FILES" -gt 0 ] || [ "$CAND_CMAKE" != "$STOCK_CMAKE" ]; then
   BIN="$IK_WT/build/bin/llama-server"
 fi
 
+PROMPTS="$ROOT/dsv41/bench/prompts.json"
+if [ ! -f "$PROMPTS" ]; then PROMPTS="$HERE/bench/prompts.json"; fi
 OUT="${BENCH_OUT:-$HERE/runs/last_bench.json}"
-python3 "$HERE/bench/bench_novel.py" --bin "$BIN" --candidate "$HERE/candidate.json" --prompts "$ROOT/dsv41/bench/prompts.json" --port "$PORT" --out "$OUT"
+python3 "$HERE/bench/bench_novel.py" --bin "$BIN" --candidate "$HERE/candidate.json" --prompts "$PROMPTS" --port "$PORT" --out "$OUT"
 rc=$?
 if [ $rc -ne 0 ]; then echo "ERROR: benchmark failed (rc=$rc)"; exit 4; fi
 METRIC="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metric"])' "$OUT")"
