@@ -1,0 +1,132 @@
+diff --git a/appliance/router/cmd/llm-router/failover.go b/appliance/router/cmd/llm-router/failover.go
+index 4cff0e6..560fd47 100644
+--- a/appliance/router/cmd/llm-router/failover.go
++++ b/appliance/router/cmd/llm-router/failover.go
+@@ -151,8 +151,9 @@ func (rt *Router) markM5Offline(err error) {
+ // serveM5Alias proxies an M5 alias request and, if the connection fails before
+ // any response is written, retries the same request on rtx with the fallback
+ // model. A remote peer that accepts a request but never returns headers gets a
+-// health probe after one second; only a failed probe cancels that attempt.
+-// The proxy is copied per request so the shared proxy remains unchanged.
++// health probe at request start; only a failed probe after a one-second grace
++// period cancels that attempt. The proxy is copied per request so the shared
++// proxy remains unchanged.
+ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed requestPayload, model, fallback, incomingHop string) {
+ 	base := rt.m5Prox
+ 	proxy := *base
+@@ -191,9 +192,30 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 			close(done)
+ 		}()
+ 
++		probeTimeout := time.Duration(rt.cfg.ProbeTimeoutMs) * time.Millisecond
++		if probeTimeout < time.Second {
++			probeTimeout = time.Second
++		}
++		probeCtx, probeCancel := context.WithTimeout(r.Context(), probeTimeout)
++		defer probeCancel()
++		probeCh := make(chan backendStatus, 1)
++		go func() {
++			probeCh <- rt.probe(probeCtx, rt.cfg.M5Upstream, backendM5)
++		}()
++
+ 		timer := time.NewTimer(time.Second)
+ 		timeout := timer.C
+ 		headers := tracked.headerCh
++		probePending := true
++		probeFailed := false
++		stopTimer := func() {
++			if !timer.Stop() {
++				select {
++				case <-timer.C:
++				default:
++				}
++			}
++		}
+ 	wait:
+ 		for {
+ 			select {
+@@ -202,34 +224,47 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 			case <-headers:
+ 				headers = nil
+ 				timeout = nil
+-				if !timer.Stop() {
+-					select {
+-					case <-timer.C:
+-					default:
+-					}
++				stopTimer()
++			case st := <-probeCh:
++				probePending = false
++				if st.OK || r.Context().Err() != nil {
++					// A healthy peer may be loading a cold model for minutes.
++					timeout = nil
++					stopTimer()
++				} else {
++					probeFailed = true
+ 				}
+ 			case <-timeout:
+ 				timeout = nil
+-				// Prefer a response or an already-completed attempt over starting
+-				// a probe when both events become ready together.
++				// Prefer a response or an already-completed attempt over acting on
++				// the probe when both events become ready together.
+ 				select {
+ 				case <-done:
+ 					break wait
+ 				case <-headers:
+ 					headers = nil
++					stopTimer()
+ 					continue
+ 				default:
+ 				}
+ 
+-				probeTimeout := time.Duration(rt.cfg.ProbeTimeoutMs) * time.Millisecond
+-				if probeTimeout < time.Second {
+-					probeTimeout = time.Second
++				if probePending {
++					select {
++					case <-done:
++						break wait
++					case <-headers:
++						headers = nil
++						stopTimer()
++						continue
++					case st := <-probeCh:
++						probePending = false
++						if st.OK || r.Context().Err() != nil {
++							continue
++						}
++						probeFailed = true
++					}
+ 				}
+-				probeCtx, probeCancel := context.WithTimeout(r.Context(), probeTimeout)
+-				st := rt.probe(probeCtx, rt.cfg.M5Upstream, backendM5)
+-				probeCancel()
+-				if st.OK || r.Context().Err() != nil {
+-					// A healthy peer may be loading a cold model for minutes.
++				if !probeFailed {
+ 					continue
+ 				}
+ 
+@@ -237,6 +272,7 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 				select {
+ 				case <-headers:
+ 					headers = nil
++					stopTimer()
+ 					continue
+ 				default:
+ 				}
+@@ -250,12 +286,7 @@ func (rt *Router) serveM5Alias(w http.ResponseWriter, r *http.Request, parsed re
+ 				break wait
+ 			}
+ 		}
+-		if !timer.Stop() {
+-			select {
+-			case <-timer.C:
+-			default:
+-			}
+-		}
++		stopTimer()
+ 	}
+ 
+ 	// ReverseProxy normally reports the cancellation through ErrorHandler. Keep
