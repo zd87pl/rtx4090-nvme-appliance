@@ -127,10 +127,12 @@ func newProxyWithDialTimeout(target *url.URL, name string, dialTimeout time.Dura
 	}
 	// Flush immediately so SSE tokens are delivered as they are produced.
 	p.FlushInterval = -1
+	p.BufferPool = newSyncBufferPool()
 	p.Transport = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Minute, // frontier models can take minutes to load
 		DisableCompression:    true,
@@ -402,7 +404,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (rt *Router) handleRouted(w http.ResponseWriter, r *http.Request) {
 	incomingHop := r.Header.Get(hopHeader)
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
+	body, err := readRequestBody(w, r, rt.cfg.MaxBodyBytes)
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable", "invalid_request_error")
 		return
