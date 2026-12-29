@@ -1,0 +1,59 @@
+diff --git a/appliance/router/cmd/llm-router/health_probe.go b/appliance/router/cmd/llm-router/health_probe.go
+new file mode 100644
+index 0000000..2da288e
+--- /dev/null
++++ b/appliance/router/cmd/llm-router/health_probe.go
+@@ -0,0 +1,9 @@
++package main
++
++// healthProbeCall represents one synchronous probe round. Waiters receive the
++// same results without starting background refreshes or changing cache expiry.
++type healthProbeCall struct {
++	done chan struct{}
++	rtx  backendStatus
++	m5   backendStatus
++}
+diff --git a/appliance/router/cmd/llm-router/main.go b/appliance/router/cmd/llm-router/main.go
+index fb919fe..83a4130 100644
+--- a/appliance/router/cmd/llm-router/main.go
++++ b/appliance/router/cmd/llm-router/main.go
+@@ -108,10 +108,11 @@ type Router struct {
+ 	rtxProx *httputil.ReverseProxy
+ 	m5Prox  *httputil.ReverseProxy
+ 
+-	mu       sync.Mutex
+-	cacheAt  time.Time
+-	cacheRTX backendStatus
+-	cacheM5  backendStatus
++	mu        sync.Mutex
++	cacheAt   time.Time
++	cacheRTX  backendStatus
++	cacheM5   backendStatus
++	probeCall *healthProbeCall
+ }
+ 
+ func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
+@@ -251,6 +252,13 @@ func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
+ 		rt.mu.Unlock()
+ 		return a, b
+ 	}
++	if call := rt.probeCall; call != nil {
++		rt.mu.Unlock()
++		<-call.done
++		return call.rtx, call.m5
++	}
++	call := &healthProbeCall{done: make(chan struct{})}
++	rt.probeCall = call
+ 	rt.mu.Unlock()
+ 
+ 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)
+@@ -264,6 +272,9 @@ func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
+ 
+ 	rt.mu.Lock()
+ 	rt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b
++	call.rtx, call.m5 = a, b
++	rt.probeCall = nil
++	close(call.done)
+ 	rt.mu.Unlock()
+ 	return a, b
+ }
