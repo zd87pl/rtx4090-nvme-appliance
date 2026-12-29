@@ -1,0 +1,36 @@
+{
+  "taskset": null,
+  "env": {
+    "GGML_CUDA_NO_PINNED": "1"
+  },
+  "cmake_args": [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc",
+    "-DGGML_CUDA=ON",
+    "-DCMAKE_CUDA_ARCHITECTURES=89",
+    "-DGGML_CUDA_FORCE_CUBLAS=OFF",
+    "-DGGML_LTO=ON"
+  ],
+  "args": [
+    "--moe-cache-mib",
+    "15000",
+    "--moe-cache-cpu-share",
+    "1.0",
+    "-t",
+    "16",
+    "-fa",
+    "on",
+    "-c",
+    "32768",
+    "-np",
+    "1",
+    "-ub",
+    "512",
+    "-b",
+    "512",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0"
+  ]
+}
