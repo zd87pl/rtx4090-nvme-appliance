@@ -1,0 +1,118 @@
+diff --git a/appliance/router/cmd/llm-router/health.go b/appliance/router/cmd/llm-router/health.go
+new file mode 100644
+index 0000000..e6e61ab
+--- /dev/null
++++ b/appliance/router/cmd/llm-router/health.go
+@@ -0,0 +1,61 @@
++package main
++
++import (
++	"context"
++	"sync"
++	"time"
++)
++
++// statuses returns cached health whenever caching is enabled and a previous
++// probe exists. Once that cache expires, callers keep using the last known
++// status while a single background probe refreshes it. The first probe, and
++// all probes with caching disabled, remain synchronous.
++func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
++	rt.mu.Lock()
++	if rt.cfg.HealthCacheMs > 0 && !rt.cacheAt.IsZero() {
++		a, b := rt.cacheRTX, rt.cacheM5
++		if time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
++			rt.mu.Unlock()
++			return a, b
++		}
++		if !rt.refreshing {
++			rt.refreshing = true
++			go rt.refreshBackground()
++		}
++		rt.mu.Unlock()
++		return a, b
++	}
++	rt.mu.Unlock()
++
++	return rt.refreshStatuses(ctx)
++}
++
++// refreshBackground detaches the refresh from the request that triggered it,
++// so cancelling that request does not cancel the health update.
++func (rt *Router) refreshBackground() {
++	defer func() {
++		rt.mu.Lock()
++		rt.refreshing = false
++		rt.mu.Unlock()
++	}()
++	rt.refreshStatuses(context.Background())
++}
++
++// refreshStatuses probes both backends and publishes the result as one cache
++// update. Probe timeouts are independent of the caller's cancellation.
++func (rt *Router) refreshStatuses(ctx context.Context) (backendStatus, backendStatus) {
++	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)
++	defer cancel()
++
++	var a, b backendStatus
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()
++	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()
++	wg.Wait()
++
++	rt.mu.Lock()
++	rt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b
++	rt.mu.Unlock()
++	return a, b
++}
+diff --git a/appliance/router/cmd/llm-router/main.go b/appliance/router/cmd/llm-router/main.go
+index c42c284..846c6cb 100644
+--- a/appliance/router/cmd/llm-router/main.go
++++ b/appliance/router/cmd/llm-router/main.go
+@@ -108,10 +108,11 @@ type Router struct {
+ 	rtxProx *httputil.ReverseProxy
+ 	m5Prox  *httputil.ReverseProxy
+ 
+-	mu       sync.Mutex
+-	cacheAt  time.Time
+-	cacheRTX backendStatus
+-	cacheM5  backendStatus
++	mu         sync.Mutex
++	cacheAt    time.Time
++	cacheRTX   backendStatus
++	cacheM5    backendStatus
++	refreshing bool
+ }
+ 
+ func newProxy(target *url.URL, name string) *httputil.ReverseProxy {
+@@ -232,30 +233,6 @@ func (rt *Router) probe(ctx context.Context, base, side string) backendStatus {
+ 	return st
+ }
+ 
+-func (rt *Router) statuses(ctx context.Context) (backendStatus, backendStatus) {
+-	rt.mu.Lock()
+-	if !rt.cacheAt.IsZero() && time.Since(rt.cacheAt) < time.Duration(rt.cfg.HealthCacheMs)*time.Millisecond {
+-		a, b := rt.cacheRTX, rt.cacheM5
+-		rt.mu.Unlock()
+-		return a, b
+-	}
+-	rt.mu.Unlock()
+-
+-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(rt.cfg.ProbeTimeoutMs)*time.Millisecond+time.Second)
+-	defer cancel()
+-	var a, b backendStatus
+-	var wg sync.WaitGroup
+-	wg.Add(2)
+-	go func() { defer wg.Done(); a = rt.probe(pctx, rt.cfg.RTXUpstream, backendRTX) }()
+-	go func() { defer wg.Done(); b = rt.probe(pctx, rt.cfg.M5Upstream, backendM5) }()
+-	wg.Wait()
+-
+-	rt.mu.Lock()
+-	rt.cacheAt, rt.cacheRTX, rt.cacheM5 = time.Now(), a, b
+-	rt.mu.Unlock()
+-	return a, b
+-}
+-
+ type decision struct {
+ 	Backend string
+ 	Model   string // model name to send upstream ("" = leave body unchanged)
